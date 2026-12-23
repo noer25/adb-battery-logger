@@ -1,7 +1,7 @@
 ﻿"""充电记录：独立于耗电（续航阶段）测试的充电过程跟踪。
 
 判定规则：
-- 电源连接（plugged 非“未连接电源”）且充放电状态不为“放电中”即视为充电中；
+- 能识别为电源连接（有线／无线／底座等）且充放电状态不为“放电中／未充电／已充满”即视为充电中；
 - 充电方式按 plugged 归类为有线／无线／底座；
 - 充电区间由相邻两次有效采样之间的状态变化切分：未充电 → 充电（开始），
   充电 → 未充电／已充满（结束）；充电方式改变时也切分为新的事件；
@@ -48,8 +48,18 @@ ACTIVE_STATUSES = {"recording", "stopped"}
 COUNTER_RESET_THRESHOLD_UAH = 1_000_000
 
 
-def power_mode(plugged: str) -> Optional[str]:
-    """把 dumpsys battery 的电源连接文字归类为充电方式；未连接电源返回 None。"""
+def power_mode(plugged: str, plugged_mask: Optional[int] = None) -> Optional[str]:
+    """把电源连接信息归类为充电方式；未连接电源或无法识别的连接方式返回 None。"""
+    if isinstance(plugged_mask, int):
+        if plugged_mask == 0:
+            return None
+        if plugged_mask & 4:
+            return "wireless"
+        if plugged_mask & 8:
+            return "dock"
+        if plugged_mask & 3:
+            return "wired"
+        return None
     text = (plugged or "").strip()
     if not text or text in {"未知", "未连接电源"} or text.startswith("其他"):
         return None
@@ -60,6 +70,14 @@ def power_mode(plugged: str) -> Optional[str]:
     if "交流" in text or "USB" in text.upper():
         return "wired"
     return "other"
+
+
+def is_unplugged(reading) -> bool:
+    """只有明确读到 plugged == 0（或旧数据明确写“未连接电源”）才判定为物理断开电源。"""
+    mask = getattr(reading, "plugged_mask", None)
+    if isinstance(mask, int):
+        return mask == 0
+    return (getattr(reading, "plugged", "") or "").strip() == "未连接电源"
 
 
 def is_charging(status: str, plugged: str) -> bool:
@@ -102,15 +120,19 @@ def _counter_ok(previous: Optional[int], current: Optional[int]) -> bool:
 
 
 def finalize_event(event: dict) -> dict:
-    """补全充电区间的时长、充入百分点和估算充入电量。"""
-    event["duration_seconds"] = _elapsed_between(event.get("start_time"), event.get("end_time"))
-    if event["duration_seconds"] is not None:
-        event["duration_seconds"] = round(event["duration_seconds"], 3)
+    """补全充电区间的时长、充入百分点和估算充入电量；时长与电量均扣除未观测的离线间隔。"""
+    span = _elapsed_between(event.get("start_time"), event.get("end_time"))
+    gap = max(0.0, float(event.get("resumed_gap_seconds") or 0.0))
+    event["duration_seconds"] = round(max(0.0, span - gap), 3) if span is not None else None
     start, end = event.get("start_level"), event.get("end_level")
     event["added_percentage_points"] = end - start if start is not None and end is not None else None
     event["estimated_charge_ah"] = None
-    if event.get("counter_segment_valid") and _counter_ok(event.get("start_counter_uah"), event.get("end_counter_uah")):
-        event["estimated_charge_ah"] = round((event["end_counter_uah"] - event["start_counter_uah"]) / 1_000_000, 4)
+    if event.get("counter_segment_valid"):
+        observed = event.get("observed_charge_uah")
+        if isinstance(observed, (int, float)):
+            event["estimated_charge_ah"] = round(max(0.0, float(observed)) / 1_000_000, 4)
+        elif _counter_ok(event.get("start_counter_uah"), event.get("end_counter_uah")):
+            event["estimated_charge_ah"] = round((event["end_counter_uah"] - event["start_counter_uah"]) / 1_000_000, 4)
     return event
 
 
@@ -175,12 +197,22 @@ class ChargingSession:
             source = Path(record["source_session"]).name if record.get("source_session") else "未知会话"
             event = {k: v for k, v in resumed_event.items() if k not in {"suspended_at", "last_charge_time"}}
             event["resumed"] = True
-            event["resumed_gap_seconds"] = (
-                round(max(0.0, (self.started_at - reference).total_seconds()), 3) if reference is not None else None
+            previous_gap = max(0.0, float(event.get("resumed_gap_seconds") or 0.0))
+            current_gap = (
+                round(max(0.0, (self.started_at - reference).total_seconds()), 3) if reference is not None else 0.0
             )
+            event["resumed_gap_seconds"] = round(previous_gap + current_gap, 3) if (reference is not None or previous_gap) else None
+            if "observed_charge_uah" not in event or not isinstance(event.get("observed_charge_uah"), (int, float)):
+                last_counter = (self.last_sample or {}).get("charge_counter_uah")
+                start_counter = event.get("start_counter_uah")
+                event["observed_charge_uah"] = (
+                    last_counter - start_counter
+                    if isinstance(last_counter, int) and _counter_ok(start_counter, last_counter)
+                    else 0
+                )
             event["note"] = (
-                "接续上次会话记录的未结束区间；两次记录之间的时间未计入时长，"
-                "区间结束时间以本次重新捕获到充电结束为准。"
+                "接续上次会话记录的未结束区间；两次记录之间的离线间隔不计入充电时长，"
+                "估算充入电量只累计已观测采样的相邻差值（充入百分点仍按区间首末电量差计算）。"
             )
             previous_sample = self.last_sample or {}
             if event.get("max_level") is None:
@@ -191,6 +223,7 @@ class ChargingSession:
                 event["max_temperature_c"] = previous_sample.get("temperature_c")
             event.setdefault("sample_count", 0)
             self.active_event = event
+            self.next_event_id = max(self.next_event_id, int(event.get("event_id") or 0) + 1)
             self.resumed = True
             self._last_charge_time = last_charge_time
             self.notes.append(
@@ -214,7 +247,8 @@ class ChargingSession:
         if last_time is not None and self.last_sample.get("charging"):
             duration = _elapsed_between(self.active_event.get("start_time"), last_time.isoformat())
             if duration is not None:
-                return duration
+                gap = max(0.0, float(self.active_event.get("resumed_gap_seconds") or 0.0))
+                return max(0.0, duration - gap)
         return self.active_event.get("duration_seconds") or 0.0
 
     def add_reading(self, reading, details: dict | None = None) -> dict:
@@ -227,8 +261,9 @@ class ChargingSession:
         if not self.active:
             raise RuntimeError("充电记录已停止，不能继续写入采样。")
         timestamp = now_cn()
-        mode = power_mode(reading.plugged)
-        charging = is_charging(reading.status, reading.plugged)
+        plugged_mask = getattr(reading, "plugged_mask", None)
+        mode = power_mode(reading.plugged, plugged_mask)
+        charging = mode is not None and reading.status not in {"放电中", "未充电", "已充满"}
         level = reading.level
         if level is not None and reading.scale and reading.scale != 100:
             level = round(reading.level / reading.scale * 100, 2)
@@ -262,7 +297,7 @@ class ChargingSession:
         elif self.active_event is not None:
             if reading.status == "已充满":
                 outcome = "full"
-            elif power_mode(reading.plugged) is None:
+            elif is_unplugged(reading):
                 outcome = "unplugged"
             else:
                 outcome = "not_charging"
@@ -298,6 +333,7 @@ class ChargingSession:
             "end_counter_uah": None,
             "counter_segment_valid": sample["charge_counter_uah"] is not None,
             "estimated_charge_ah": None,
+            "observed_charge_uah": 0,
             "sample_count": 1,
             "resumed": False,
             "resumed_gap_seconds": None,
@@ -323,8 +359,12 @@ class ChargingSession:
             event["max_temperature_c"] = temperature
         counter = sample["charge_counter_uah"]
         if counter is not None:
-            if event.get("counter_segment_valid") and self._last_counter_uah is not None and not _counter_ok(self._last_counter_uah, counter):
-                event["counter_segment_valid"] = False
+            previous_counter = self._last_counter_uah
+            if previous_counter is not None:
+                if _counter_ok(previous_counter, counter):
+                    event["observed_charge_uah"] = event.get("observed_charge_uah", 0) + (counter - previous_counter)
+                else:
+                    event["counter_segment_valid"] = False
             event["end_counter_uah"] = counter
             self._last_counter_uah = counter
         self._last_charge_time = _parse_time(sample["timestamp"])
@@ -339,8 +379,11 @@ class ChargingSession:
         elif event.get("end_level") is None:
             event["end_level"] = event.get("max_level")
         if end_counter is not None:
-            if event.get("counter_segment_valid") and not _counter_ok(event.get("start_counter_uah"), end_counter):
-                event["counter_segment_valid"] = False
+            if self._last_counter_uah is not None:
+                if _counter_ok(self._last_counter_uah, end_counter):
+                    event["observed_charge_uah"] = event.get("observed_charge_uah", 0) + (end_counter - self._last_counter_uah)
+                else:
+                    event["counter_segment_valid"] = False
             event["end_counter_uah"] = end_counter
         event["outcome"] = outcome
         finalize_event(event)
@@ -486,7 +529,7 @@ def _last_sample_from_file(samples_path: Path) -> Optional[dict]:
 
 
 def find_resumable_session(device_model: str, max_age_hours: float = 12, base_dir: Path | None = None) -> Optional[dict]:
-    """查找同一设备最近一次在充电中停止、且尚未被后续记录接续过的记录。"""
+    """查找同一设备最近一次未结束充电区间（手动停止或可恢复异常退出记录），避开仍活跃或被接续的会话。"""
     root = base_dir or charging_sessions_root()
     if not root.is_dir():
         return None
@@ -506,7 +549,8 @@ def find_resumable_session(device_model: str, max_age_hours: float = 12, base_di
             superseded.add(str(old))
     now = now_cn()
     for metadata_path, metadata in loaded:
-        if metadata.get("status") != "stopped":
+        status = metadata.get("status")
+        if status not in ("stopped", "recording"):
             continue
         if metadata_path.parent.resolve().as_posix() in superseded:
             continue
@@ -515,9 +559,18 @@ def find_resumable_session(device_model: str, max_age_hours: float = 12, base_di
         resumable = metadata.get("resumable_event")
         if not resumable:
             continue
-        ended = _parse_time(metadata.get("ended_at"))
-        if ended is None or (now - ended) > timedelta(hours=max_age_hours):
-            continue
+        if status == "stopped":
+            ended = _parse_time(metadata.get("ended_at"))
+            if ended is None or (now - ended) > timedelta(hours=max_age_hours):
+                continue
+        else:
+            try:
+                checkpoint_age_seconds = now.timestamp() - metadata_path.stat().st_mtime
+            except OSError:
+                continue
+            # 正常记录中的会话约每 30 个采样周期落盘一次；90 秒内仍更新视为仍在运行，避免两个实例互相接续。
+            if not 90 <= checkpoint_age_seconds <= max_age_hours * 3600:
+                continue
         last_sample = _last_sample_from_file(metadata_path.parent / "samples.jsonl")
         if last_sample is None:
             continue

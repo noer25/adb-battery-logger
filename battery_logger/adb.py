@@ -310,20 +310,25 @@ def parse_battery_dump(output: str) -> BatteryReading:
         values[key.strip().lower()] = value.strip()
 
     temperature = _parse_int(values, "temperature")
+    status_code = _parse_int(values, "status")
     plugged = _parse_int(values, "plugged")
     if plugged is None:
-        plugged = 0
-        for key, bit in (("ac powered", 1), ("usb powered", 2), ("wireless powered", 4), ("dock powered", 8)):
-            if _parse_bool(values, key):
-                plugged |= bit
+        power_keys = ("ac powered", "usb powered", "wireless powered", "dock powered")
+        if any(key in values for key in power_keys):
+            plugged = 0
+            for key, bit in (("ac powered", 1), ("usb powered", 2), ("wireless powered", 4), ("dock powered", 8)):
+                if _parse_bool(values, key):
+                    plugged |= bit
     return BatteryReading(
         level=_parse_int(values, "level"),
         scale=_parse_int(values, "scale"),
         voltage_mv=_parse_int(values, "voltage"),
         temperature_c=temperature / 10 if temperature is not None else None,
-        status=status_label(_parse_int(values, "status")),
+        status=status_label(status_code),
         plugged=plugged_label(plugged),
         health=health_label(_parse_int(values, "health")),
         technology=values.get("technology", ""),
         charge_counter_uah=_parse_int(values, "charge counter"),
+        plugged_mask=plugged,
+        status_code=status_code,
     )

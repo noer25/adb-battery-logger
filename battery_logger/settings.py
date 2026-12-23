@@ -11,6 +11,11 @@ DEFAULT_SETTINGS = {
     "test_type": "6小时综合续航测试",
     "template_id": "builtin_comprehensive_6h",
     "sample_interval": 1,
+    "charging_tester": "",
+    "charge_sample_interval": 2,
+    "charge_follow_up": True,
+    "charge_auto_stop": True,
+    "active_mode": "discharge",
 }
 
 
@@ -23,6 +28,8 @@ class SettingsStore:
             return dict(DEFAULT_SETTINGS)
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return dict(DEFAULT_SETTINGS)
             return {**DEFAULT_SETTINGS, **data}
         except (OSError, json.JSONDecodeError):
             return dict(DEFAULT_SETTINGS)

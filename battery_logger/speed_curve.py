@@ -8,6 +8,7 @@
 Excel 导出以 assets/templates/充电曲线模板.xlsx（用户提供的模板）为底稿：
 模板中 Sheet1 的 B3:B24 为“时间（分钟）”、F3:F24 为“电量”，内嵌一张平滑散点图
 “（测试机型）充电速度曲线”。导出时写入节点数据，并把标题中的“（测试机型）”替换为设备型号。
+节点超过模板 22 行容量时，完整节点表自动写到图表下方第 60 行起，图表引用同步扩展。
 """
 
 import io
@@ -38,6 +39,8 @@ TEMPLATE_TIME_COLUMN = "B"
 TEMPLATE_LEVEL_COLUMN = "F"
 TEMPLATE_TIME_RANGE = f"Sheet1!${TEMPLATE_TIME_COLUMN}${TEMPLATE_FIRST_ROW}:${TEMPLATE_TIME_COLUMN}${TEMPLATE_LAST_ROW}"
 TEMPLATE_LEVEL_RANGE = f"Sheet1!${TEMPLATE_LEVEL_COLUMN}${TEMPLATE_FIRST_ROW}:${TEMPLATE_LEVEL_COLUMN}${TEMPLATE_LAST_ROW}"
+EXTENDED_HEADER_ROW = 59
+EXTENDED_FIRST_ROW = 60
 
 
 def parse_curve_time(value) -> Optional[float]:
@@ -177,12 +180,22 @@ def _format_number(value: float) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
+def _node_ranges(node_count: int) -> tuple[str, str]:
+    if node_count <= TEMPLATE_MAX_POINTS:
+        return TEMPLATE_TIME_RANGE, TEMPLATE_LEVEL_RANGE
+    last_row = EXTENDED_FIRST_ROW + node_count - 1
+    time_range = f"Sheet1!${TEMPLATE_TIME_COLUMN}${EXTENDED_FIRST_ROW}:${TEMPLATE_TIME_COLUMN}${last_row}"
+    level_range = f"Sheet1!${TEMPLATE_LEVEL_COLUMN}${EXTENDED_FIRST_ROW}:${TEMPLATE_LEVEL_COLUMN}${last_row}"
+    return time_range, level_range
+
+
 def _patch_sheet(xml: str, nodes: list[dict]) -> str:
-    """把节点写入 B3:B24（分钟）与 F3:F24（电量小数），多余行清空为空白单元格。"""
+    """把节点写入 B/F 列（分钟与电量小数），超出模板 22 行时写到图表下方的扩展区域。"""
+    extended = len(nodes) > TEMPLATE_MAX_POINTS
     values: dict[str, Optional[float]] = {}
     for offset in range(TEMPLATE_MAX_POINTS):
         row = TEMPLATE_FIRST_ROW + offset
-        if offset < len(nodes):
+        if not extended and offset < len(nodes):
             node = nodes[offset]
             values[f"{TEMPLATE_TIME_COLUMN}{row}"] = float(node["minutes"])
             values[f"{TEMPLATE_LEVEL_COLUMN}{row}"] = float(node["level"]) / 100
@@ -205,7 +218,32 @@ def _patch_sheet(xml: str, nodes: list[dict]) -> str:
             return f'<c r="{key}"{attrs}/>'
         return f'<c r="{key}"{attrs}><v>{_format_number(value)}</v></c>'
 
-    return cell_pattern.sub(replace, xml)
+    xml = cell_pattern.sub(replace, xml)
+    if extended:
+        header_row = (
+            f'<row r="{EXTENDED_HEADER_ROW}" ht="16.5" spans="2:6">'
+            f'<c r="B{EXTENDED_HEADER_ROW}" s="2" t="s"><v>1</v></c>'
+            f'<c r="F{EXTENDED_HEADER_ROW}" s="2" t="s"><v>2</v></c></row>'
+        )
+        body_rows = []
+        for offset, node in enumerate(nodes):
+            row = EXTENDED_FIRST_ROW + offset
+            body_rows.append(
+                f'<row r="{row}" ht="16.5" spans="2:6">'
+                f'<c r="{TEMPLATE_TIME_COLUMN}{row}" s="5"><v>{_format_number(float(node["minutes"]))}</v></c>'
+                f'<c r="{TEMPLATE_LEVEL_COLUMN}{row}" s="8"><v>{_format_number(float(node["level"]) / 100)}</v></c>'
+                f'</row>'
+            )
+        last_row = EXTENDED_FIRST_ROW + len(nodes) - 1
+        extra = header_row + "".join(body_rows)
+        xml = xml.replace("</sheetData>", extra + "</sheetData>", 1)
+        xml = re.sub(
+            r'(<dimension\s+ref="[A-Z]+\d+:[A-Z]+)\d+(")',
+            lambda m: f"{m.group(1)}{max(53, last_row)}{m.group(2)}",
+            xml,
+            count=1,
+        )
+    return xml
 
 
 def _reorder_scaling(inner: str) -> str:
@@ -219,6 +257,7 @@ def _reorder_scaling(inner: str) -> str:
 
 def _fill_series_cache(series: str, nodes: list[dict]) -> str:
     count = len(nodes)
+    time_range, level_range = _node_ranges(count)
     x_points = "".join(
         f'<c:pt idx="{index}"><c:v>{_format_number(node["minutes"])}</c:v></c:pt>' for index, node in enumerate(nodes)
     )
@@ -228,10 +267,10 @@ def _fill_series_cache(series: str, nodes: list[dict]) -> str:
     )
     series = series.replace('<c:tx><c:strRef><c:f>#REF!</c:f>', "<c:tx><c:strRef><c:f>Series</c:f>", 1)
     series = re.sub(r"<c:xVal>(.*?)</c:xVal>",
-                    lambda m: "<c:xVal>" + _replace_cache(m.group(1), "General", TEMPLATE_TIME_RANGE, count, x_points) + "</c:xVal>",
+                    lambda m: "<c:xVal>" + _replace_cache(m.group(1), "General", time_range, count, x_points) + "</c:xVal>",
                     series, count=1, flags=re.S)
     series = re.sub(r"<c:yVal>(.*?)</c:yVal>",
-                    lambda m: "<c:yVal>" + _replace_cache(m.group(1), "0%", TEMPLATE_LEVEL_RANGE, count, y_points) + "</c:yVal>",
+                    lambda m: "<c:yVal>" + _replace_cache(m.group(1), "0%", level_range, count, y_points) + "</c:yVal>",
                     series, count=1, flags=re.S)
     return series
 
@@ -296,8 +335,8 @@ def fill_speed_curve_template(
         raise ValueError(f"找不到充电曲线模板：{template_path}")
     if output_path.resolve() == template_path.resolve():
         raise ValueError("导出目标不能覆盖充电曲线模板本身。")
-    if len(nodes) > TEMPLATE_MAX_POINTS:
-        raise ValueError(f"曲线节点数（{len(nodes)}）超过模板容量（{TEMPLATE_MAX_POINTS} 个）。")
+    if not nodes:
+        raise ValueError("没有可用于绘制充电速度曲线的节点。")
     title = title_for(device_model)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = output_path.with_name(f".{output_path.stem}.speed.tmp.xlsx")
@@ -421,7 +460,8 @@ def _extract_payload(payload: bytes, title: str) -> dict:
             for nested in _REL_ELEMENT.findall(readable[nested_rels].decode("utf-8")):
                 nested_target = _resolve_target(nested_rels, _xml_attr(nested, "Target"))
                 parts[nested_target] = readable[nested_target]
-        parts[nested_rels] = readable[nested_rels]
+        if nested_rels in readable:
+            parts[nested_rels] = readable[nested_rels]
     parts[sheet_rels] = readable[sheet_rels]
     return {
         "sheet_part": sheet_part,

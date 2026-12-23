@@ -92,9 +92,8 @@ def export_session(session, output_path: Path | str, template_path: Path | str) 
     for merged_range in list(summary_ws.merged_cells.ranges):
         if merged_range.min_col <= 4 and merged_range.max_row >= 2:
             summary_ws.unmerge_cells(str(merged_range))
-    want_info = options["test_info"] or options["top_summary"]
-    info_ws = wb.create_sheet("测试信息") if want_info else None
-    raw_ws = wb.create_sheet("采集明细") if options["raw_samples"] or options["battery_curve"] else None
+    info_ws = wb.create_sheet("测试信息") if options["test_info"] else None
+    raw_ws = wb.create_sheet("采集明细") if options["raw_samples"] else None
     chart_ws = wb.create_sheet("电量曲线") if options["battery_curve"] else None
     display_name = getattr(session, "template_display_name", session.test_type)
 
@@ -292,7 +291,37 @@ def export_session(session, output_path: Path | str, template_path: Path | str) 
             if type(cell).__name__ == "Cell" and isinstance(cell.value, str):
                 cell.value = None
 
-    if chart_ws is not None and raw_ws is not None:
+    if chart_ws is not None:
+        # 关闭“采集明细”时，只在“电量曲线”页图表下方写三列曲线必需数据，不生成完整明细工作表。
+        if raw_ws is not None:
+            data = Reference(raw_ws, min_col=7, min_row=1, max_row=last_raw_row)
+            categories = Reference(raw_ws, min_col=3, min_row=2, max_row=last_raw_row)
+        else:
+            curve_header_row = 32
+            curve_first_row = curve_header_row + 1
+            curve_last_row = curve_header_row + len(session.samples)
+            for col, header in enumerate(("总经过秒", "电量", "采集时间"), 1):
+                chart_ws.cell(row=curve_header_row, column=col, value=header)
+            _style_header(chart_ws, curve_header_row, 1, 3)
+            for offset, sample in enumerate(session.samples):
+                row_idx = curve_first_row + offset
+                level = sample.get("level")
+                scale = sample.get("scale") or 100
+                chart_ws.cell(row=row_idx, column=1, value=sample.get("elapsed_seconds"))
+                level_cell = chart_ws.cell(
+                    row=row_idx,
+                    column=2,
+                    value=level / scale if level is not None and scale else None,
+                )
+                level_cell.number_format = "0%"
+                time_cell = chart_ws.cell(row=row_idx, column=3, value=_excel_datetime(sample["timestamp"]))
+                time_cell.number_format = "yyyy-mm-dd hh:mm:ss"
+            chart_ws.column_dimensions["A"].width = 16
+            chart_ws.column_dimensions["B"].width = 12
+            chart_ws.column_dimensions["C"].width = 22
+            data = Reference(chart_ws, min_col=2, min_row=curve_header_row, max_row=curve_last_row)
+            categories = Reference(chart_ws, min_col=1, min_row=curve_first_row, max_row=curve_last_row)
+
         # 新增连续采样折线图，保留模板原有项目柱状图。
         line_chart = LineChart()
         line_chart.title = f"{session.device_model} {display_name}｜连续电量曲线"
@@ -304,8 +333,6 @@ def export_session(session, output_path: Path | str, template_path: Path | str) 
         line_chart.y_axis.scaling.max = 1
         line_chart.height = 14
         line_chart.width = 27
-        data = Reference(raw_ws, min_col=7, min_row=1, max_row=last_raw_row)
-        categories = Reference(raw_ws, min_col=3, min_row=2, max_row=last_raw_row)
         line_chart.add_data(data, titles_from_data=True)
         line_chart.set_categories(categories)
         line_chart.legend = None

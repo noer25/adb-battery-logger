@@ -155,3 +155,53 @@ def test_merge_template_workbooks_appends_styled_sheet_and_chart(tmp_path):
     assert series.xVal.numRef.numCache.ptCount == 3
     assert series.yVal.numRef.numCache.ptCount == 3
     merged.close()
+
+
+def test_long_charging_curve_extends_beyond_template_rows(tmp_path):
+    template = speed_curve_template_path()
+    before = template.read_bytes()
+    nodes = [
+        {"minutes": index * 5, "level": min(100.0, 20.0 + index * 3), "final": False}
+        for index in range(24)
+    ]
+    nodes.append({"minutes": 120.5, "level": 92.5, "final": True})
+
+    direct = tmp_path / "long_direct.xlsx"
+    fill_speed_curve_template(template, direct, nodes, "PMW110")
+    assert template.read_bytes() == before
+
+    payload, _ = build_speed_curve_workbook_bytes(nodes, "PMW110")
+    target = tmp_path / "book_long.xlsx"
+    wb = __import__("openpyxl").Workbook()
+    wb.active.title = "充电信息"
+    wb.save(target)
+    wb.close()
+    merge_template_workbooks(target, [payload])
+
+    merged = load_workbook(target)
+    assert merged.sheetnames == ["充电信息", SPEED_CURVE_SHEET_TITLE]
+    ws = merged[SPEED_CURVE_SHEET_TITLE]
+    assert ws["B59"].value == "时间" and ws["F59"].value == "电量"
+    for idx, node in enumerate(nodes):
+        row = 60 + idx
+        assert ws[f"B{row}"].value == pytest.approx(node["minutes"])
+        assert ws[f"F{row}"].value == pytest.approx(node["level"] / 100)
+        assert ws[f"F{row}"].number_format == "0%"
+    last_row = 60 + len(nodes) - 1
+    assert ws[f"B{last_row + 1}"].value is None
+    for row in range(3, 25):
+        assert ws[f"B{row}"].value is None and ws[f"F{row}"].value is None
+
+    chart = ws._charts[0]
+    series = chart.series[0]
+    assert series.xVal.numRef.f.endswith(f"$B$60:$B${last_row}")
+    assert series.yVal.numRef.f.endswith(f"$F$60:$F${last_row}")
+    assert series.xVal.numRef.numCache.ptCount == len(nodes)
+    assert series.yVal.numRef.numCache.ptCount == len(nodes)
+    merged.close()
+
+    direct_wb = load_workbook(direct)
+    direct_ws = direct_wb.active
+    assert direct_ws["B60"].value == 0
+    assert direct_ws[f"B{last_row}"].value == pytest.approx(120.5)
+    direct_wb.close()

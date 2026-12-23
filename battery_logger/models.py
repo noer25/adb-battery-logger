@@ -13,6 +13,8 @@ class BatteryReading:
     health: str = "未知"
     technology: str = ""
     charge_counter_uah: Optional[int] = None
+    plugged_mask: Optional[int] = None
+    status_code: Optional[int] = None
 
     @property
     def battery_fraction(self) -> Optional[float]:

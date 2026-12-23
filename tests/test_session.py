@@ -139,3 +139,19 @@ def test_empty_stage_cannot_be_finalized(tmp_path):
     else:
         raise AssertionError("空阶段不应结算")
     session.finish()
+
+
+def test_settings_store_handles_non_dict_and_corrupt_json(tmp_path):
+    from battery_logger.settings import DEFAULT_SETTINGS, SettingsStore
+
+    path = tmp_path / "settings.json"
+    store = SettingsStore(path)
+    for content in ('["not", "dict"]', '"plain string"', "123", "{broken"):
+        path.write_text(content, encoding="utf-8")
+        assert store.load() == DEFAULT_SETTINGS
+
+    path.write_text('{"sample_interval": 5, "tester": "甲"}', encoding="utf-8")
+    loaded = store.load()
+    assert loaded["sample_interval"] == 5
+    assert loaded["tester"] == "甲"
+    assert loaded["charge_auto_stop"] is True

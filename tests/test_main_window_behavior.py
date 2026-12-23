@@ -247,9 +247,12 @@ def test_charging_session_records_and_updates_ui(tmp_path, monkeypatch):
         BatteryReading(level=55, scale=100, voltage_mv=4200, temperature_c=33.0, status="充电中", plugged="USB", charge_counter_uah=1_500_000),
         {},
     ))
-    assert window.charge_level_value.text() == "55%"
-    assert window.charge_voltage_value.text() == "4.200 V"
-    assert window.charge_temperature_value.text() == "33.0 °C"
+    assert window.charge_level_value.text() == "55"
+    assert window.charge_level_card.unit_label.text() == "%"
+    assert window.charge_voltage_value.text() == "4.200"
+    assert window.charge_voltage_card.unit_label.text() == "V"
+    assert window.charge_temperature_value.text() == "33.0"
+    assert window.charge_temperature_card.unit_label.text() == "°C"
     assert window.charge_mode_value.text() == "有线充电"
     assert window.charge_table.rowCount() == 1
     assert window.charge_table.item(0, 1).text() == "有线充电"
@@ -449,4 +452,47 @@ def test_charging_resume_reuses_unfinished_event_and_prevents_conflict(tmp_path,
     assert window.session is None
     assert seen_models and "充电记录" in seen_models[-1][1]
     window._finish_charging()
+    window.close()
+
+
+def test_auto_stop_requires_prior_connection_and_ignores_unknown_power(tmp_path, monkeypatch):
+    monkeypatch.setattr("battery_logger.charging.charging_sessions_root", lambda: tmp_path / "charging_sessions")
+    monkeypatch.setattr("battery_logger.main_window.BatteryWorker", StubWorker)
+    window = make_window(tmp_path, monkeypatch)
+    window.charge_follow_checkbox.setChecked(False)
+    window.charge_auto_stop_checkbox.setChecked(True)
+    window.mode_tabs.setCurrentIndex(1)
+    window.start_charging()
+
+    # 未插线就开始记录：前两条未连接电源采样不触发自动停止
+    window.on_charge_reading(BatteryReading(level=40, status="放电中", plugged="未连接电源", plugged_mask=0))
+    window.on_charge_reading(BatteryReading(level=40, status="放电中", plugged="未连接电源", plugged_mask=0))
+    assert window.charge_session.active is True
+
+    # 插入 USB 后再插入状态未知/未知掩码位：不得误判为拔线
+    window.on_charge_reading(BatteryReading(level=41, status="充电中", plugged="USB", plugged_mask=2))
+    window.on_charge_reading(BatteryReading(level=41, status="充电中", plugged="其他（16）", plugged_mask=16))
+    assert window.charge_session.active is True
+    window.on_charge_reading(BatteryReading(level=41, status="充电中", plugged="未知", plugged_mask=None))
+    assert window.charge_session.active is True
+
+    # 明确物理断开（plugged_mask == 0）才自动停止
+    window.on_charge_reading(BatteryReading(level=41, status="放电中", plugged="未连接电源", plugged_mask=0))
+    assert window.charge_session.active is False
+    window.close()
+
+
+def test_discharge_stat_cards_do_not_duplicate_units(tmp_path, monkeypatch):
+    window = make_window(tmp_path, monkeypatch)
+    window.start_test()
+    window.worker.stop()
+    window.worker.wait(1000)
+    window.on_reading(BatteryReading(level=85, scale=100, voltage_mv=4312, temperature_c=32.5, status="放电中"))
+    assert window.level_value.text() == "85"
+    assert window.level_card.unit_label.text() == "%"
+    assert window.voltage_value.text() == "4.312"
+    assert window.voltage_card.unit_label.text() == "V"
+    assert window.temperature_value.text() == "32.5"
+    assert window.temperature_card.unit_label.text() == "°C"
+    window._finish_session()
     window.close()

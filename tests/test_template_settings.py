@@ -259,3 +259,58 @@ def test_export_builtin_chart_keeps_values_when_info_and_raw_disabled(tmp_path):
     assert summary["C17"].value == pytest.approx(0.05)
     assert len(summary._charts) == 1
     wb.close()
+
+
+def test_export_top_summary_without_test_info_omits_info_sheet(tmp_path):
+    template = make_template(tmp_path / "source.xlsx")
+    session = make_session(tmp_path, options={
+        "top_summary": True,
+        "test_info": False,
+        "raw_samples": False,
+        "battery_curve": False,
+        "template_chart": False,
+        "raw_backup_path": False,
+    })
+    output = tmp_path / "summary_only.xlsx"
+    export_session(session, output, template)
+    wb = load_workbook(output, data_only=False)
+    assert wb.sheetnames == ["原工作表"]
+    summary = wb["原工作表"]
+    assert summary["C2"].value == "测试机型"
+    assert summary["C3"].value == "我的模板"
+    assert summary["C8"].value == pytest.approx(1.0)
+    assert summary["C9"].value == pytest.approx(0.9)
+    assert summary["C12"].value == pytest.approx(0.05)
+    assert summary["C14"].value is None
+    wb.close()
+
+
+def test_export_curve_without_raw_samples_writes_minimal_chart_source_only(tmp_path):
+    template = make_template(tmp_path / "source.xlsx")
+    session = make_session(tmp_path, options={
+        "top_summary": False,
+        "test_info": True,
+        "raw_samples": False,
+        "battery_curve": True,
+        "template_chart": False,
+        "raw_backup_path": False,
+    })
+    output = tmp_path / "curve_only.xlsx"
+    export_session(session, output, template)
+    wb = load_workbook(output, data_only=False)
+    assert wb.sheetnames == ["原工作表", "测试信息", "电量曲线"]
+    curve_ws = wb["电量曲线"]
+    assert len(curve_ws._charts) == 1
+    assert [curve_ws.cell(row=32, column=c).value for c in range(1, 5)] == ["总经过秒", "电量", "采集时间", None]
+    assert curve_ws["A33"].value == session.samples[0]["elapsed_seconds"]
+    assert curve_ws["B33"].value == pytest.approx(1.0)
+    assert curve_ws.max_row == 32 + len(session.samples)
+    series = curve_ws._charts[0].series[0]
+    assert "'采集明细'" not in series.val.numRef.f
+    assert "'电量曲线'" in series.val.numRef.f
+
+    info = wb["测试信息"]
+    assert info["B9"].value == pytest.approx(1.0)
+    assert info["B10"].value == pytest.approx(0.9)
+    assert info["B11"].value == len(session.samples)
+    wb.close()

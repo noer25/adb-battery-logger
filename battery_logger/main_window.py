@@ -41,6 +41,7 @@ from .charging import (
     find_resumable_session,
     format_charge_duration,
     is_charging,
+    is_unplugged,
     power_mode,
 )
 from .exporter import export_charging_session, export_session
@@ -169,6 +170,7 @@ class MainWindow(QMainWindow):
         self._alert_dialog = None
         self._checkpointing = False
         self._charge_auto_stopped = False
+        self._charge_seen_power_connected = False
         self.tray_icon = None
         try:
             self.adb_path = find_adb()
@@ -1622,14 +1624,14 @@ class MainWindow(QMainWindow):
         self.sample_history.append(sample)
         fraction = reading.battery_fraction
         index = len(self.sample_history)
-        level_text = f"{fraction * 100:.0f}%" if fraction is not None else "—"
+        level_text = f"{fraction * 100:.0f}" if fraction is not None else "—"
         self.level_card.set_value(level_text, f"{reading.status} · 第 {index} 次采样", tone="green" if reading.status == "充电中" else "red")
         self.voltage_card.set_value(
-            f"{reading.voltage_mv / 1000:.3f} V" if reading.voltage_mv is not None else "—",
+            f"{reading.voltage_mv / 1000:.3f}" if reading.voltage_mv is not None else "—",
             f"最新读数 · {now_cn():%H:%M:%S}",
         )
         self.temperature_card.set_value(
-            f"{reading.temperature_c:.1f} °C" if reading.temperature_c is not None else "—",
+            f"{reading.temperature_c:.1f}" if reading.temperature_c is not None else "—",
             "电池温度",
             tone="amber" if (reading.temperature_c is not None and reading.temperature_c >= 40) else None,
         )
@@ -2048,14 +2050,18 @@ class MainWindow(QMainWindow):
             self.charge_follow_checkbox.setToolTip("没有找到同一设备 12 小时内未结束的充电区间；开始后将新建记录。")
 
     def _auto_stop_charging_after_disconnect(self, reading) -> bool:
-        """最新采样显示手机已不再连接电源（例如拔掉数据线）时，立即自动停止并保存充电记录。
+        """曾检测到电源连接后，明确读到物理断开（plugged == 0）时自动停止并保存充电记录。
 
+        开始记录时尚未插线不会触发；未知电源字段或未知掩码位也不会被当作拔线。
         返回 True 表示本次采样触发了自动停止，调用方不要再刷新已停止会话的状态文案。
         """
         session = self.charge_session
         if not session or not session.active:
             return False
-        if not self.charge_auto_stop_checkbox.isChecked() or power_mode(reading.plugged) is not None:
+        if not is_unplugged(reading):
+            self._charge_seen_power_connected = True
+            return False
+        if not self.charge_auto_stop_checkbox.isChecked() or not self._charge_seen_power_connected:
             return False
         self._charge_auto_stopped = True
         self.charge_log("检测到充电断开，正在自动停止充电记录并保存数据。")
@@ -2091,6 +2097,7 @@ class MainWindow(QMainWindow):
         self.charge_history = []
         self.charge_event_results = []
         self.charge_error_count = 0
+        self._charge_seen_power_connected = False
         for label in (
             self.charge_level_value,
             self.charge_voltage_value,
@@ -2173,15 +2180,17 @@ class MainWindow(QMainWindow):
         self.charge_history.append(self.charge_session.samples[-1])
         level = self.charge_session.samples[-1].get("level")
         count = len(self.charge_history)
-        if level is not None:
-            self.charge_level_value.setText(f"{level:.0f}%" if float(level).is_integer() else f"{level:.1f}%")
-        self.charge_level_card.set_value(self.charge_level_card.value_label.text(), f"{reading.status} · 第 {count} 次采样", tone="green")
+        if level is None:
+            level_text = "—"
+        else:
+            level_text = f"{level:.0f}" if float(level).is_integer() else f"{level:.1f}"
+        self.charge_level_card.set_value(level_text, f"{reading.status} · 第 {count} 次采样", tone="green")
         self.charge_voltage_card.set_value(
-            f"{reading.voltage_mv / 1000:.3f} V" if reading.voltage_mv is not None else "—",
+            f"{reading.voltage_mv / 1000:.3f}" if reading.voltage_mv is not None else "—",
             f"最新读数 · {now_cn():%H:%M:%S}",
         )
         self.charge_temperature_card.set_value(
-            f"{reading.temperature_c:.1f} °C" if reading.temperature_c is not None else "—",
+            f"{reading.temperature_c:.1f}" if reading.temperature_c is not None else "—",
             "电池温度",
             tone="amber" if (reading.temperature_c is not None and reading.temperature_c >= 40) else None,
         )

@@ -88,3 +88,17 @@ def test_read_charging_stats_returns_empty_on_error_or_unsupported():
     client.run = lambda args, timeout=20: next(outputs)
     assert client.read_charging_stats("serial") == {}
     assert client.read_charging_stats("serial") == {}
+
+
+def test_parse_battery_dump_does_not_turn_missing_power_info_into_unplugged():
+    missing = parse_battery_dump("Current Battery Service state:\n  level: 50\n  status: 3")
+    assert missing.plugged == "未知"
+    assert missing.plugged_mask is None
+
+    explicit_zero = parse_battery_dump("Current Battery Service state:\n  level: 50\n  plugged: 0")
+    assert explicit_zero.plugged == "未连接电源"
+    assert explicit_zero.plugged_mask == 0
+
+    ac_from_booleans = parse_battery_dump("Current Battery Service state:\n  AC powered: true\n  USB powered: false")
+    assert ac_from_booleans.plugged_mask == 1
+    assert ac_from_booleans.plugged == "交流电源"
