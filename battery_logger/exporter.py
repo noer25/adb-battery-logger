@@ -1,10 +1,8 @@
-import math
 from datetime import datetime
 from pathlib import Path
 
 from openpyxl import load_workbook
 from openpyxl.chart import LineChart, Reference
-from openpyxl.chart.label import DataLabel, DataLabelList
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -359,16 +357,24 @@ def export_session(session, output_path: Path | str, template_path: Path | str) 
     wb.calculation.fullCalcOnLoad = True
     wb.calculation.forceFullCalc = True
     temp_path = output_path.with_name(f".{output_path.stem}.tmp.xlsx")
-    wb.save(temp_path)
-    wb.close()
-    temp_path.replace(output_path)
-
-    check = load_workbook(output_path, data_only=False)
-    assert session.test_type in check.sheetnames
-    if chart_ws is not None:
-        assert len(check["电量曲线"]._charts) == 1
-        assert check["电量曲线"]._charts[0].series
-    check.close()
+    try:
+        wb.save(temp_path)
+        wb.close()
+        check = load_workbook(temp_path, data_only=False)
+        try:
+            if session.test_type not in check.sheetnames:
+                raise ValueError(f"导出校验失败：工作簿缺少主工作表“{session.test_type}”。")
+            if chart_ws is not None:
+                charts = check["电量曲线"]._charts if "电量曲线" in check.sheetnames else []
+                if len(charts) != 1 or not charts[0].series:
+                    raise ValueError("导出校验失败：“电量曲线”工作表的图表结构不完整。")
+        finally:
+            check.close()
+        temp_path.replace(output_path)
+    except Exception:
+        wb.close()
+        temp_path.unlink(missing_ok=True)
+        raise
     return output_path
 
 
@@ -562,14 +568,25 @@ def export_charging_session(session, output_path: Path | str) -> Path:
     wb.calculation.fullCalcOnLoad = True
     wb.calculation.forceFullCalc = True
     temp_path = output_path.with_name(f".{output_path.stem}.tmp.xlsx")
-    wb.save(temp_path)
-    if speed_curve_payload:
-        merge_template_workbooks(temp_path, [speed_curve_payload])
-    check = load_workbook(temp_path, data_only=False)
-    assert len(check["电量曲线"]._charts) == 1
-    if speed_curve_payload:
-        assert SPEED_CURVE_SHEET_TITLE in check.sheetnames
-        assert len(check[SPEED_CURVE_SHEET_TITLE]._charts) == 1
-    check.close()
-    temp_path.replace(output_path)
+    try:
+        wb.save(temp_path)
+        wb.close()
+        if speed_curve_payload:
+            merge_template_workbooks(temp_path, [speed_curve_payload])
+        check = load_workbook(temp_path, data_only=False)
+        try:
+            if "电量曲线" not in check.sheetnames or len(check["电量曲线"]._charts) != 1:
+                raise ValueError("导出校验失败：充电记录工作簿的“电量曲线”不完整。")
+            if speed_curve_payload:
+                if SPEED_CURVE_SHEET_TITLE not in check.sheetnames:
+                    raise ValueError("导出校验失败：充电速度曲线工作表缺失。")
+                if len(check[SPEED_CURVE_SHEET_TITLE]._charts) != 1:
+                    raise ValueError("导出校验失败：充电速度曲线图表缺失。")
+        finally:
+            check.close()
+        temp_path.replace(output_path)
+    except Exception:
+        wb.close()
+        temp_path.unlink(missing_ok=True)
+        raise
     return output_path

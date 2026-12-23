@@ -12,10 +12,16 @@ PLATFORM_TOOLS_FILES = [
     "NOTICE.txt",
     "source.properties",
 ]
+MISSING_PLATFORM_TOOLS = [
+    name for name in PLATFORM_TOOLS_FILES
+    if not (PLATFORM_TOOLS_DIR / name).is_file()
+]
+if MISSING_PLATFORM_TOOLS:
+    raise FileNotFoundError(f"打包缺少 ADB 必需文件：{', '.join(MISSING_PLATFORM_TOOLS)}")
+
 VENDOR_DATAS = [
     (str(PLATFORM_TOOLS_DIR / name), "vendor/platform-tools")
     for name in PLATFORM_TOOLS_FILES
-    if (PLATFORM_TOOLS_DIR / name).is_file()
 ]
 
 a = Analysis(

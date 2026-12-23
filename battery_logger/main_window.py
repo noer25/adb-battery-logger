@@ -2,6 +2,7 @@ import ctypes
 import math
 import re
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -86,6 +87,14 @@ from .workers import ADBActionWorker, BatteryWorker
 
 CHART_COLORS = ("#E4002B", "#0F9F6B", "#3B6FE8")
 
+_DETACHED_THREADS: set = set()
+
+
+def _track_detached_thread(worker) -> None:
+    """线程尚未退出时与即将销毁的父对象解除父子关系，保留引用直到其自然结束。"""
+    _DETACHED_THREADS.add(worker)
+    worker.finished.connect(lambda w=worker: _DETACHED_THREADS.discard(w))
+
 
 def _format_clock(seconds: float) -> str:
     total = max(0, int(seconds))
@@ -158,7 +167,9 @@ class MainWindow(QMainWindow):
         self.charge_session = None
         self.worker = None
         self.charge_worker = None
-        self.action_worker = None
+        self._action_workers: set = set()
+        self._closing = False
+        self._charging_model_pending = False
         self.exporting = False
         self.charge_exporting = False
         self.sample_history = []
@@ -168,7 +179,6 @@ class MainWindow(QMainWindow):
         self.charge_error_count = 0
         self._reminded_stage = None
         self._alert_dialog = None
-        self._checkpointing = False
         self._charge_auto_stopped = False
         self._charge_seen_power_connected = False
         self.tray_icon = None
@@ -1193,11 +1203,9 @@ class MainWindow(QMainWindow):
     def _refresh_mode_locks(self) -> None:
         discharging = bool(self.session and self.session.active)
         charging = bool(self.charge_session and self.charge_session.active)
-        exporting = bool(self.exporting)
-        if not discharging and not exporting:
-            self.start_button.setEnabled(not charging)
-        if not charging and not exporting:
-            self.charge_start_button.setEnabled(not discharging)
+        exporting = bool(self.exporting or self.charge_exporting)
+        self.start_button.setEnabled(not (discharging or charging or exporting))
+        self.charge_start_button.setEnabled(not (discharging or charging or exporting))
         if hasattr(self, "mode_stack"):
             self._sync_state_controls()
 
@@ -1434,6 +1442,32 @@ class MainWindow(QMainWindow):
         dialog.connected.connect(self._on_connected)
         dialog.exec()
 
+    def _launch_action_worker(self, action, *, on_success=None, on_failed=None, on_raw=None) -> ADBActionWorker:
+        worker = ADBActionWorker(action, self)
+        self._action_workers.add(worker)
+        if on_success is not None:
+            worker.succeeded.connect(on_success)
+        if on_failed is not None:
+            worker.failed.connect(on_failed)
+        if on_raw is not None:
+            worker.raw_failed.connect(on_raw)
+        worker.finished.connect(lambda w=worker: self._action_workers.discard(w))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        return worker
+
+    def _stop_battery_worker(self, worker) -> None:
+        if worker is None:
+            return
+        worker.stop()
+        worker.wait(5000)
+        is_running = getattr(worker, "isRunning", None)
+        if callable(is_running) and is_running():
+            detach = getattr(worker, "setParent", None)
+            if callable(detach):
+                detach(None)
+            _track_detached_thread(worker)
+
     def connect_phone(self, charging: bool = False) -> None:
         if not self._require_adb():
             return
@@ -1456,11 +1490,12 @@ class MainWindow(QMainWindow):
         device_card.name_label.setText("正在连接")
         device_card.sub_label.setText(address or "等待连接地址")
         set_property(status, "tone", "linking")
-        self.action_worker = ADBActionWorker(connect_and_read_model, self)
-        self.action_worker.succeeded.connect(self._on_action_connected)
-        self.action_worker.failed.connect(lambda message, raw="": self._on_connection_failed(message, raw, charging))
-        self.action_worker.raw_failed.connect(self._on_connection_raw_failed)
-        self.action_worker.start()
+        self._launch_action_worker(
+            connect_and_read_model,
+            on_success=self._on_action_connected,
+            on_failed=lambda message, raw="": self._on_connection_failed(message, raw, charging),
+            on_raw=self._on_connection_raw_failed,
+        )
 
     def _on_connection_raw_failed(self, raw: str) -> None:
         if raw:
@@ -1488,18 +1523,23 @@ class MainWindow(QMainWindow):
                 model = ""
             return new_address, model, output
 
-        self.action_worker = ADBActionWorker(refresh_and_read_model, self)
-        self.action_worker.succeeded.connect(self._on_port_refreshed)
-        self.action_worker.failed.connect(lambda message, raw="": self._on_connection_failed(message, raw, charging))
-        self.action_worker.raw_failed.connect(self._on_connection_raw_failed)
-        self.action_worker.start()
+        self._launch_action_worker(
+            refresh_and_read_model,
+            on_success=self._on_port_refreshed,
+            on_failed=lambda message, raw="": self._on_connection_failed(message, raw, charging),
+            on_raw=self._on_connection_raw_failed,
+        )
 
     def _on_port_refreshed(self, result) -> None:
+        if self._closing:
+            return
         new_address, model, _output = result
         self._on_connected(new_address, model)
         self.log(f"无线调试端口已刷新：{new_address}")
 
     def _on_action_connected(self, result) -> None:
+        if self._closing:
+            return
         address, model, output = result
         self._on_connected(address, model)
         self.log(output)
@@ -1524,6 +1564,8 @@ class MainWindow(QMainWindow):
         self.save_settings()
 
     def _on_connection_failed(self, message: str, raw: str = "", charging: bool = False) -> None:
+        if self._closing:
+            return
         for side in (False, True):
             _address, connect_button, refresh_port_button, status, device_card = self._link_views(side)
             connect_button.setEnabled(True)
@@ -1888,6 +1930,8 @@ class MainWindow(QMainWindow):
             self._reminded_stage = None
             self.end_stage_button.setEnabled(False)
             self.begin_stage_button.setEnabled(True)
+            if self.worker is not None:
+                self.worker.set_paused(True)
             self.log(f"本阶段已结束，测试已暂停。请切换手机应用后，点击“开始下一阶段”继续记录：{next_stage_name}。")
             QApplication.beep()
             self._flash_taskbar()
@@ -1906,6 +1950,8 @@ class MainWindow(QMainWindow):
         except RuntimeError as exc:
             QMessageBox.warning(self, "无法开始下一阶段", str(exc))
             return
+        if self.worker is not None:
+            self.worker.set_paused(False)
         index = self.session.current_stage_index
         if 0 <= index < self.stage_table.rowCount():
             self.stage_table.item(index, 5).setText("进行中")
@@ -1937,8 +1983,7 @@ class MainWindow(QMainWindow):
         if not self.session or not self.session.active:
             return
         if self.worker:
-            self.worker.stop()
-            self.worker.wait(15000)
+            self._stop_battery_worker(self.worker)
         current_result_count = len(self.session.stage_results)
         self.session.finish()
         for result in self.session.stage_results[current_result_count:]:
@@ -1961,6 +2006,8 @@ class MainWindow(QMainWindow):
 
     def _on_exported(self, path) -> None:
         self.exporting = False
+        if self._closing:
+            return
         self.export_button.setEnabled(bool(self.session and self.session.samples))
         self.start_button.setEnabled(True)
         self._refresh_mode_locks()
@@ -1969,6 +2016,8 @@ class MainWindow(QMainWindow):
 
     def _on_export_failed(self, message: str) -> None:
         self.exporting = False
+        if self._closing:
+            return
         self.export_button.setEnabled(bool(self.session and self.session.samples))
         self.start_button.setEnabled(True)
         self._refresh_mode_locks()
@@ -2007,24 +2056,51 @@ class MainWindow(QMainWindow):
         self.log("正在生成 Excel……")
         # 持有一份参考，避免导出期间切换会话导致结果归属混乱。
         session = self.session
-        worker = ADBActionWorker(lambda: export_session(session, filename, template), self)
-        self.action_worker = worker
-        worker.succeeded.connect(self._on_exported)
-        worker.failed.connect(self._on_export_failed)
-        worker.start()
+        self._launch_action_worker(
+            lambda: export_session(session, filename, template),
+            on_success=self._on_exported,
+            on_failed=self._on_export_failed,
+        )
 
     # ---------- 充电记录 ----------
 
     def _charging_device_model(self) -> str:
+        """只读本地已填写/已保存的型号；不在界面线程同步调用 ADB。"""
         model = self.model_input.text().strip() or self.settings.get("device_model", "").strip()
-        if not model and self.serial:
-            try:
-                model = ADBClient(self.adb_path).device_model(self.serial).strip()
-            except Exception:
-                model = ""
         if model and self.model_input.text().strip() != model:
             self.model_input.setText(model)
         return model
+
+    def _fetch_model_then_start_charging(self) -> None:
+        if self._charging_model_pending or not self.serial:
+            return
+        self._charging_model_pending = True
+        self.charge_status.setText("正在后台读取设备型号……")
+        serial = self.serial
+        self._launch_action_worker(
+            lambda: ADBClient(self.adb_path).device_model(serial),
+            on_success=self._on_charging_model_ready,
+            on_failed=self._on_charging_model_failed,
+        )
+
+    def _on_charging_model_ready(self, result) -> None:
+        self._charging_model_pending = False
+        if self._closing:
+            return
+        model = str(result or "").strip()
+        if model:
+            self.model_input.setText(model)
+            self.start_charging()
+        else:
+            self.charge_status.setText("未能读取设备型号，请在左侧填写设备型号后再开始。")
+            QMessageBox.warning(self, "缺少设备型号", "未能自动读取设备型号，请在左侧填写设备型号后再开始充电记录。")
+
+    def _on_charging_model_failed(self, message: str) -> None:
+        self._charging_model_pending = False
+        if self._closing:
+            return
+        self.charge_status.setText("设备型号读取失败，请手动填写后重试")
+        QMessageBox.warning(self, "读取设备型号失败", f"{message}\n请核对连接状态，或在左侧“设备型号”中手动填写后重试。")
 
     def _find_resumable(self, model: str) -> dict | None:
         if not model:
@@ -2080,7 +2156,11 @@ class MainWindow(QMainWindow):
         if self.charge_session and self.charge_session.active:
             QMessageBox.information(self, "记录进行中", "当前已有充电记录正在进行。")
             return
-        model = self._charging_device_model() or "未命名设备"
+        model = self._charging_device_model()
+        if not model and self.serial:
+            self._fetch_model_then_start_charging()
+            return
+        model = model or "未命名设备"
         continue_from = None
         if self.charge_follow_checkbox.isChecked():
             continue_from = self._find_resumable(model)
@@ -2154,19 +2234,14 @@ class MainWindow(QMainWindow):
         self.save_settings()
 
     def _request_checkpoint(self) -> None:
-        """采样线程周期性请求元数据落盘；落盘放在后台线程，避免阻塞界面。"""
-        if self._checkpointing or not self.charge_session or not self.charge_session.active:
-            return
-        self._checkpointing = True
+        """元数据只包含事件与统计摘要，体积很小；直接在主线程加锁原子写入，避免后台线程并发改同一 tmp 文件。"""
         session = self.charge_session
-
-        def write():
+        if not session or not session.active:
+            return
+        try:
             session.checkpoint()
-            return None
-
-        worker = ADBActionWorker(write, self)
-        worker.finished.connect(lambda: setattr(self, "_checkpointing", False))
-        worker.start()
+        except Exception as exc:
+            self.charge_log(f"充电记录检查点保存失败：{exc}")
 
     def on_charge_reading(self, payload) -> None:
         if not self.charge_session or not self.charge_session.active:
@@ -2404,8 +2479,7 @@ class MainWindow(QMainWindow):
         auto_stopped = self._charge_auto_stopped
         self._charge_auto_stopped = False
         if self.charge_worker is not None:
-            self.charge_worker.stop()
-            self.charge_worker.wait(15000)
+            self._stop_battery_worker(self.charge_worker)
         changes = self.charge_session.finish("unplugged" if auto_stopped else "stopped")
         finished = changes.get("event_finished") if changes else None
         if finished is not None:
@@ -2449,6 +2523,8 @@ class MainWindow(QMainWindow):
 
     def _on_charge_exported(self, path) -> None:
         self.charge_exporting = False
+        if self._closing:
+            return
         self.charge_export_button.setEnabled(bool(self.charge_session and self.charge_session.samples))
         self.charge_start_button.setEnabled(True)
         self._refresh_mode_locks()
@@ -2457,6 +2533,8 @@ class MainWindow(QMainWindow):
 
     def _on_charge_export_failed(self, message: str) -> None:
         self.charge_exporting = False
+        if self._closing:
+            return
         self.charge_export_button.setEnabled(bool(self.charge_session and self.charge_session.samples))
         self.charge_start_button.setEnabled(True)
         self._refresh_mode_locks()
@@ -2487,16 +2565,21 @@ class MainWindow(QMainWindow):
         self._refresh_mode_locks()
         self.charge_log("正在生成充电记录 Excel……")
         session = self.charge_session
-        worker = ADBActionWorker(lambda: export_charging_session(session, filename), self)
-        self.action_worker = worker
-        worker.succeeded.connect(self._on_charge_exported)
-        worker.failed.connect(self._on_charge_export_failed)
-        worker.start()
+        self._launch_action_worker(
+            lambda: export_charging_session(session, filename),
+            on_success=self._on_charge_exported,
+            on_failed=self._on_charge_export_failed,
+        )
 
     def _stop_action_worker(self) -> None:
-        worker = self.action_worker
-        if worker is not None and worker.isRunning():
-            worker.wait(5000)
+        deadline = time.monotonic() + 6.0
+        for worker in list(self._action_workers):
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            if worker.isRunning():
+                worker.wait(remaining_ms)
+            if worker.isRunning():
+                worker.setParent(None)
+                _track_detached_thread(worker)
 
     def closeEvent(self, event) -> None:
         if self.session and self.session.active:
@@ -2504,13 +2587,21 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.Yes:
                 event.ignore()
                 return
-            self._finish_session()
         if self.charge_session and self.charge_session.active:
             answer = QMessageBox.question(self, "退出软件", "充电记录仍在进行。退出前是否停止并保存已采集数据？")
             if answer != QMessageBox.Yes:
                 event.ignore()
                 return
+
+        self._closing = True
+        self.timer.stop()
+        if self.session and self.session.active:
+            self._finish_session()
+        if self.charge_session and self.charge_session.active:
             self._finish_charging()
+        else:
+            self._stop_battery_worker(self.charge_worker)
+        self._stop_battery_worker(self.worker)
         self._stop_action_worker()
         self.save_settings()
         event.accept()

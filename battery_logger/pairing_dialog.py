@@ -17,6 +17,8 @@ from .ui_theme import SECONDARY, icon, icon_label, set_property
 from .ui_widgets import card_frame, field_label, section_label
 from .workers import ADBActionWorker
 
+_DETACHED_DIALOG_WORKERS: set = set()
+
 
 class PairingDialog(QDialog):
     connected = Signal(str, str)
@@ -25,6 +27,7 @@ class PairingDialog(QDialog):
         super().__init__(parent)
         self.adb_path = adb_path
         self.worker = None
+        self._closed = False
         self._raw_error = ""
         self.setWindowTitle("无线 ADB 配对引导")
         self.setMinimumWidth(520)
@@ -122,7 +125,19 @@ class PairingDialog(QDialog):
         self.connect_button.setEnabled(not busy)
         self.refresh_button.setEnabled(not busy)
 
+    def done(self, result: int) -> None:
+        self._closed = True
+        worker = self.worker
+        if worker is not None and worker.isRunning():
+            worker.setParent(None)
+            _DETACHED_DIALOG_WORKERS.add(worker)
+            worker.finished.connect(lambda w=worker: _DETACHED_DIALOG_WORKERS.discard(w))
+            worker.finished.connect(worker.deleteLater)
+        super().done(result)
+
     def _run(self, action, on_success) -> None:
+        if self._closed or (self.worker is not None and self.worker.isRunning()):
+            return
         self._raw_error = ""
         self._set_busy(True)
         self._set_status("正在通过 ADB 与手机通信，请稍候……", "linking")
@@ -130,6 +145,7 @@ class PairingDialog(QDialog):
         self.worker.succeeded.connect(on_success)
         self.worker.failed.connect(self._on_failure)
         self.worker.raw_failed.connect(self._on_raw_failure)
+        self.worker.finished.connect(self.worker.deleteLater)
         self.worker.start()
 
     def start_pairing(self) -> None:
@@ -139,6 +155,8 @@ class PairingDialog(QDialog):
         self._run(lambda: client.pair(address, code), self._on_paired)
 
     def _on_paired(self, output: str) -> None:
+        if self._closed:
+            return
         self._set_busy(False)
         self.pair_code.clear()
         self._set_status(f"配对成功。{output}\n请继续填写连接地址并点击“连接手机”。", "ready")
@@ -173,6 +191,8 @@ class PairingDialog(QDialog):
         self._run(refresh_and_read_model, self._on_connected)
 
     def _on_connected(self, result) -> None:
+        if self._closed:
+            return
         address, model, output = result
         self._set_busy(False)
         self.connection_address.setText(address)
@@ -184,6 +204,8 @@ class PairingDialog(QDialog):
         self._raw_error = raw
 
     def _on_failure(self, message: str) -> None:
+        if self._closed:
+            return
         self._set_busy(False)
         detail = message
         if getattr(self, "_raw_error", ""):

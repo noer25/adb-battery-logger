@@ -1,3 +1,5 @@
+import threading
+import time
 from typing import Callable
 
 from PySide6.QtCore import QThread, Signal
@@ -27,8 +29,8 @@ class BatteryWorker(QThread):
 
     - `include_details=True` 时，每次采样额外附带系统充电统计（仅 Android 14+ 支持，
       读取失败自动跳过），随读数一起通过 `reading_ready` 发出 `(reading, details)`；
-    - 每读取 `checkpoint_every` 个周期后发出 `checkpoint_due`，供调用方把会话
-      元数据落盘（耗时操作由调用方放入后台线程）。
+    - 每读取 `checkpoint_every` 个周期后发出 `checkpoint_due`；
+    - `stop()` 会同时终止正在执行的 adb 子进程并唤醒等待；`set_paused(True)` 暂停轮询但保持线程待命。
     """
 
     reading_ready = Signal(object)
@@ -43,7 +45,9 @@ class BatteryWorker(QThread):
         self.interval = interval
         self.include_details = include_details
         self.checkpoint_every = max(1, checkpoint_every)
+        self._stop_event = threading.Event()
         self._stop_requested = False
+        self._paused = False
         self._cycle_count = 0
 
     def _emit_reading(self, reading, details: dict | None = None) -> None:
@@ -53,15 +57,16 @@ class BatteryWorker(QThread):
             self.reading_ready.emit(reading)
 
     def _sleep(self, seconds: float) -> None:
-        # 使用短等待分段，停止测试时无需等待完整采样周期。
-        remaining = seconds
-        while remaining > 0 and not self._stop_requested:
-            chunk = min(0.2, remaining)
-            self.msleep(int(chunk * 1000))
-            remaining -= chunk
+        deadline = time.monotonic() + seconds
+        while not self._stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self._stop_event.wait(min(0.2, remaining)):
+                break
 
     def _try_reconnect(self, client: ADBClient) -> bool:
-        if self._stop_requested:
+        if self._stop_event.is_set() or self._paused:
             return False
         try:
             client.connect(self.serial)
@@ -70,12 +75,19 @@ class BatteryWorker(QThread):
             return False
 
     def run(self) -> None:
-        client = ADBClient(self.adb_path)
+        client = ADBClient(self.adb_path, cancel_event=self._stop_event)
         errors = 0
-        while not self._stop_requested:
+        while not self._stop_event.is_set():
+            if self._paused:
+                self._stop_event.wait(min(0.5, max(0.05, float(self.interval))))
+                continue
             try:
                 reading = client.read_battery(self.serial)
+                if self._stop_event.is_set():
+                    break
                 details = client.read_charging_stats(self.serial) if self.include_details else {}
+                if self._stop_event.is_set():
+                    break
                 self._emit_reading(reading, details)
                 if errors:
                     self.recovered.emit()
@@ -84,6 +96,8 @@ class BatteryWorker(QThread):
                 if self._cycle_count % self.checkpoint_every == 0:
                     self.checkpoint_due.emit()
             except Exception as exc:
+                if self._stop_event.is_set():
+                    break
                 errors += 1
                 if errors == 1 or errors % 10 == 0:
                     self.error_occurred.emit(f"第 {errors} 次读取失败：{exc}")
@@ -94,5 +108,10 @@ class BatteryWorker(QThread):
                 continue
             self._sleep(self.interval)
 
+    def set_paused(self, paused: bool) -> None:
+        self._paused = bool(paused)
+
     def stop(self) -> None:
         self._stop_requested = True
+        self._stop_event.set()
+        self.requestInterruption()

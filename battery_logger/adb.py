@@ -2,6 +2,7 @@ import re
 import shutil
 import socket
 import subprocess
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -44,29 +45,60 @@ def validate_address(address: str) -> str:
 
 
 class ADBClient:
-    def __init__(self, adb_path: Path | str | None = None):
+    def __init__(self, adb_path: Path | str | None = None, cancel_event=None):
         self.adb_path = Path(adb_path) if adb_path else find_adb()
+        self.cancel_event = cancel_event
+
+    def _cancelled(self) -> bool:
+        return self.cancel_event is not None and self.cancel_event.is_set()
 
     def run(self, args: list[str], timeout: int = 20) -> str:
+        if self._cancelled():
+            raise ADBError("ADB 操作已取消。")
         command = [str(self.adb_path), *args]
         kwargs = {
-            "capture_output": True,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
-            "timeout": timeout,
         }
         if hasattr(subprocess, "CREATE_NO_WINDOW"):
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
-            result = subprocess.run(command, **kwargs)
+            proc = subprocess.Popen(command, **kwargs)
         except FileNotFoundError as exc:
             raise ADBError(f"无法启动 ADB：{self.adb_path}") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise ADBError("ADB 操作超时，请检查手机与电脑是否仍在同一网络。") from exc
-        output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
-        if result.returncode != 0:
-            raise ADBError(output or f"ADB 返回错误代码 {result.returncode}。")
+
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                if self._cancelled():
+                    raise ADBError("ADB 操作已取消。")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException as exc:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise ADBError("ADB 操作超时，请检查手机与电脑是否仍在同一网络。") from exc
+            raise
+        output = "\n".join(part.strip() for part in (stdout, stderr) if part.strip())
+        if proc.returncode != 0:
+            raise ADBError(output or f"ADB 返回错误代码 {proc.returncode}。")
         return output
 
     def pair(self, pair_address: str, pairing_code: str) -> str:

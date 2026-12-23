@@ -1,5 +1,6 @@
 import json
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -80,6 +81,7 @@ class RecordingSession:
         self._started_monotonic = time.monotonic()
         self._stage_started_monotonic = self._started_monotonic
         self._sample_file = self.samples_path.open("a", encoding="utf-8", buffering=1)
+        self._metadata_lock = threading.Lock()
         self.start_stage()
         self._write_metadata()
 
@@ -192,6 +194,10 @@ class RecordingSession:
         self._write_metadata()
 
     def _write_metadata(self) -> None:
+        with self._metadata_lock:
+            self._write_metadata_impl()
+
+    def _write_metadata_impl(self) -> None:
         metadata = {
             "version": 1,
             "device_model": self.device_model,

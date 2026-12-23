@@ -10,6 +10,7 @@
 """
 
 import json
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -169,6 +170,7 @@ class ChargingSession:
         self._resumed_from: Optional[str] = None
         self._supersedes: list[str] = []
         self._sample_file = self.samples_path.open("a", encoding="utf-8", buffering=1)
+        self._metadata_lock = threading.Lock()
         if continue_from:
             self._restore_from(continue_from)
         self._write_metadata()
@@ -436,6 +438,7 @@ class ChargingSession:
         if metadata.get("kind") != "charging":
             raise ValueError(f"不是充电记录目录：{directory}")
         session = cls.__new__(cls)
+        session._metadata_lock = threading.Lock()
         session.device_model = metadata.get("device_model", "")
         session.tester = metadata.get("tester", "")
         session.directory = directory
@@ -475,6 +478,10 @@ class ChargingSession:
         return session
 
     def _write_metadata(self) -> None:
+        with self._metadata_lock:
+            self._write_metadata_impl()
+
+    def _write_metadata_impl(self) -> None:
         resumable = None
         if self.active and self.active_event is not None:
             resumable = {k: v for k, v in self.active_event.items()}
