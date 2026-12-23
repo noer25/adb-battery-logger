@@ -13,6 +13,7 @@ Excel 导出以 assets/templates/充电曲线模板.xlsx（用户提供的模板
 
 import io
 import math
+from bisect import bisect_right
 import posixpath
 import re
 import tempfile
@@ -89,10 +90,9 @@ def event_curve_nodes(
         if start_ts is not None and ts < start_ts:
             continue
         observations.append((ts, float(level)))
-    observations.sort(key=lambda item: item[0])
     if end_ts is not None and end_level is not None:
         observations.append((end_ts, float(end_level)))
-        observations.sort(key=lambda item: item[0])
+    observations.sort(key=lambda item: item[0])
     if start_ts is None:
         if not observations:
             return []
@@ -112,14 +112,11 @@ def event_curve_nodes(
     interval_minutes = interval_seconds / 60
     duration = max(0.0, end_ts - start_ts)
 
+    obs_times = [item[0] for item in observations]
+
     def level_at(target_ts: float) -> float:
-        current = origin_level
-        for ts, level in observations:
-            if ts <= target_ts + 1e-6:
-                current = level
-            else:
-                break
-        return current
+        index = bisect_right(obs_times, target_ts + 1e-6) - 1
+        return observations[index][1] if index >= 0 else origin_level
 
     nodes: list[dict] = [{"minutes": 0, "level": origin_level, "final": False}]
     index = 1

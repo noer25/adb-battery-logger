@@ -1024,6 +1024,7 @@ class MainWindow(QMainWindow):
             "总经过时间 (s)",
         )
         self.curve = self.plot_widget.plot([], [], pen=pg.mkPen(RED, width=2.2), connect="finite")
+        self.curve.setDownsampling(auto=True, method="peak")
         self.plot_reset_button = self._plot_reset_buttons[self.plot_widget]
         layout.addWidget(card, 1)
 
@@ -1103,6 +1104,7 @@ class MainWindow(QMainWindow):
             "本次记录经过时间 (s)",
         )
         self.charge_curve = self.charge_plot_widget.plot([], [], pen=pg.mkPen(GREEN, width=2.2), connect="finite")
+        self.charge_curve.setDownsampling(auto=True, method="peak")
         self.charge_plot_reset_button = self._plot_reset_buttons[self.charge_plot_widget]
         self.charge_plot_widget.setMinimumHeight(130)
         layout.addWidget(card, 1)
@@ -2425,14 +2427,19 @@ class MainWindow(QMainWindow):
         x = [float(node["minutes"]) for node in nodes]
         y = [float(node["level"]) for node in nodes]
         self.charge_speed_curve.setData(x, y)
-        for label in self.charge_speed_labels:
-            self.charge_speed_plot_widget.removeItem(label)
-        self.charge_speed_labels = []
-        for node in nodes:
-            item = pg.TextItem(format_curve_level(node["level"]), color="#4F5B7A", anchor=(0.5, 1.3))
-            item.setPos(float(node["minutes"]), float(node["level"]))
-            self.charge_speed_plot_widget.addItem(item)
-            self.charge_speed_labels.append(item)
+        if len(self.charge_speed_labels) == len(nodes):
+            for item, node in zip(self.charge_speed_labels, nodes):
+                item.setText(format_curve_level(node["level"]), color="#4F5B7A")
+                item.setPos(float(node["minutes"]), float(node["level"]))
+        else:
+            for label in self.charge_speed_labels:
+                self.charge_speed_plot_widget.removeItem(label)
+            self.charge_speed_labels = []
+            for node in nodes:
+                item = pg.TextItem(format_curve_level(node["level"]), color="#4F5B7A", anchor=(0.5, 1.3))
+                item.setPos(float(node["minutes"]), float(node["level"]))
+                self.charge_speed_plot_widget.addItem(item)
+                self.charge_speed_labels.append(item)
         step, upper = chart_axis_limits(nodes)
         axis = self.charge_speed_plot_widget.getAxis("bottom")
         axis.setTicks([[(tick, str(int(tick) if float(tick).is_integer() else tick)) for tick in _axis_ticks(0, upper, step)]])
