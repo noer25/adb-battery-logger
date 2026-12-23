@@ -1,0 +1,15 @@
+# Python 运行环境与缓存
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# PyInstaller 打包产物
+build/
+dist/
+
+# 本地验证截图与临时工作簿
+artifacts/
+
+# 用户设置、模板副本与测试会话数据（含个人信息）
+battery_data/
