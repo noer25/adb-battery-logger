@@ -13,6 +13,7 @@ from .speed_curve import (
     merge_template_workbooks,
     speed_curve_template_path,
 )
+from .power import POWER_CARD_TOOLTIP, compute_power_series
 from .templates import normalize_export_options
 
 SPEED_CURVE_TEMPLATE_PATH = speed_curve_template_path()
@@ -401,6 +402,7 @@ CHARGING_RAW_HEADERS = [
     "健康状态",
     "电池技术",
     "电荷计数 (µAh)",
+    "电池侧估算功率 (W)",
 ]
 
 
@@ -502,6 +504,10 @@ def export_charging_session(session, output_path: Path | str) -> Path:
                 cell.number_format = "0.0000"
 
     raw_ws.append(CHARGING_RAW_HEADERS)
+    from openpyxl.comments import Comment
+
+    raw_ws["N1"].comment = Comment(POWER_CARD_TOOLTIP, "ADB 电量记录仪")
+    power_series = compute_power_series(session.samples)
     for index, sample in enumerate(session.samples, 1):
         level = sample.get("level")
         raw_ws.append([
@@ -518,16 +524,19 @@ def export_charging_session(session, output_path: Path | str) -> Path:
             sample.get("health") or "",
             sample.get("technology") or "",
             sample.get("charge_counter_uah"),
+            power_series[index - 1],
         ])
     for cell in raw_ws["B"][1:]:
         cell.number_format = "yyyy-mm-dd hh:mm:ss"
     for cell in raw_ws["G"][1:]:
         cell.number_format = "0%"
+    for cell in raw_ws["N"][1:]:
+        cell.number_format = "0.00"
     last_raw_row = len(session.samples) + 1
     raw_ws.freeze_panes = "A2"
-    raw_ws.auto_filter.ref = f"A1:M{last_raw_row}"
+    raw_ws.auto_filter.ref = f"A1:N{last_raw_row}"
     _style_header(raw_ws, 1, 1, len(CHARGING_RAW_HEADERS))
-    for index, width in enumerate([9, 21, 16, 9, 17, 13, 11, 13, 12, 13, 13, 15, 18], 1):
+    for index, width in enumerate([9, 21, 16, 9, 17, 13, 11, 13, 12, 13, 13, 15, 18, 20], 1):
         raw_ws.column_dimensions[get_column_letter(index)].width = width
     raw_ws.sheet_view.showGridLines = False
 

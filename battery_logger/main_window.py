@@ -48,6 +48,7 @@ from .charging import (
 from .exporter import export_charging_session, export_session
 from . import win_frameless
 from .pairing_dialog import PairingDialog
+from .power import POWER_CARD_TOOLTIP, latest_power_watts, compute_power_series
 from .paths import exports_root, resource_path
 from .session import RecordingSession, _elapsed_between, now_cn
 from .settings import SettingsStore
@@ -1165,34 +1166,36 @@ class MainWindow(QMainWindow):
         )
 
         self.charge_level_card = StatCard("当前电量", "%", "等待采集", tone="green")
-        self.charge_voltage_card = StatCard("电压", "V", "等待采集")
+        self.charge_power_card = StatCard("充电功率", "W", "电池侧估算均值")
+        self.charge_power_card.setToolTip(POWER_CARD_TOOLTIP)
         self.charge_temperature_card = StatCard("温度", "°C", "等待采集")
         self.charge_mode_card = StatCard("充电状态", "", "等待采集")
         self.charge_duration_card = StatCard("本次充电时长", "", "等待充电事件")
         self.charge_level_value = self.charge_level_card.value_label
-        self.charge_voltage_value = self.charge_voltage_card.value_label
+        self.charge_power_value = self.charge_power_card.value_label
         self.charge_temperature_value = self.charge_temperature_card.value_label
         self.charge_mode_value = self.charge_mode_card.value_label
         self.charge_duration_value = self.charge_duration_card.value_label
         layout.addLayout(self._stat_row([
             self.charge_level_card,
-            self.charge_voltage_card,
+            self.charge_power_card,
             self.charge_temperature_card,
             self.charge_mode_card,
             self.charge_duration_card,
         ]))
 
         self.charge_metric_combo = QComboBox()
-        self.charge_metric_combo.addItems(["电量 (%)", "电压 (V)", "温度 (°C)"])
+        self.charge_metric_combo.addItems(["充电功率 (W)", "电量 (%)", "电压 (V)", "温度 (°C)"])
+        self.charge_metric_combo.setToolTip("默认显示充电功率（电池侧窗口均值估算）；可切换回电压等指标")
         self.charge_metric_combo.currentIndexChanged.connect(self.refresh_charge_plot)
         card, _combo, self.charge_plot_widget, self.charge_points_label, self.charge_plot_state_label = self._plot_panel(
             "sliders",
             "实时曲线",
             "REAL-TIME CHARGING TELEMETRY",
             self.charge_metric_combo,
-            "电量 (%)",
+            "充电功率 (W)",
             GREEN,
-            "电量 (%)",
+            "充电功率 (W)",
             "本次记录经过时间 (s)",
         )
         self.charge_curve = self.charge_plot_widget.plot([], [], pen=pg.mkPen(GREEN, width=2.2), connect="finite")
@@ -2276,7 +2279,7 @@ class MainWindow(QMainWindow):
         self._charge_seen_power_connected = False
         for label in (
             self.charge_level_value,
-            self.charge_voltage_value,
+            self.charge_power_value,
             self.charge_temperature_value,
             self.charge_mode_value,
             self.charge_duration_value,
@@ -2285,7 +2288,7 @@ class MainWindow(QMainWindow):
         self.charge_curve.setData([], [])
         self._clear_charge_speed_curve()
         self.charge_level_card.set_value("—", "等待首次采样")
-        self.charge_voltage_card.set_value("—", "等待首次采样")
+        self.charge_power_card.set_value("—", "电池侧估算均值", tone="muted")
         self.charge_temperature_card.set_value("—", "等待首次采样")
         self.charge_mode_card.set_value("—", "等待首次采样")
         self.charge_duration_card.set_value("—", "等待充电事件")
@@ -2357,10 +2360,14 @@ class MainWindow(QMainWindow):
         else:
             level_text = f"{level:.0f}" if float(level).is_integer() else f"{level:.1f}"
         self.charge_level_card.set_value(level_text, f"{reading.status} · 第 {count} 次采样", tone="green")
-        self.charge_voltage_card.set_value(
-            f"{reading.voltage_mv / 1000:.3f}" if reading.voltage_mv is not None else "—",
-            f"最新读数 · {now_cn():%H:%M:%S}",
-        )
+        latest_sample = self.charge_session.samples[-1]
+        power_w = latest_power_watts(self.charge_history)
+        if not latest_sample.get("charging"):
+            self.charge_power_card.set_value("0.0", "未在充电", tone="muted")
+        elif power_w is None:
+            self.charge_power_card.set_value("—", "均值估算中（积累样本）", tone="muted")
+        else:
+            self.charge_power_card.set_value(f"{power_w:.2f}", "电池侧估算 · 窗口均值", tone="green")
         self.charge_temperature_card.set_value(
             f"{reading.temperature_c:.1f}" if reading.temperature_c is not None else "—",
             "电池温度",
@@ -2486,10 +2493,14 @@ class MainWindow(QMainWindow):
         metric = self.charge_metric_combo.currentIndex()
         x = [sample["elapsed_seconds"] for sample in self.charge_history]
         if metric == 0:
+            y = [p if p is not None else math.nan for p in compute_power_series(self.charge_history)]
+            self.charge_plot_widget.setLabel("left", "充电功率 (W)")
+            self._set_plot_y_range(self.charge_plot_widget, x, y, padding_ratio=0.12, min_span=2.0)
+        elif metric == 1:
             y = [sample["level"] if sample.get("level") is not None else math.nan for sample in self.charge_history]
             self.charge_plot_widget.setLabel("left", "电量 (%)")
             self._set_plot_y_range(self.charge_plot_widget, x, y, clamp=(0.0, 100.0), padding_ratio=0.06, min_span=4.0)
-        elif metric == 1:
+        elif metric == 2:
             y = [sample["voltage_mv"] / 1000 if sample.get("voltage_mv") is not None else math.nan for sample in self.charge_history]
             self.charge_plot_widget.setLabel("left", "电压 (V)")
             self._set_plot_y_range(self.charge_plot_widget, x, y, padding_ratio=0.12, min_span=0.05)

@@ -249,8 +249,10 @@ def test_charging_session_records_and_updates_ui(tmp_path, monkeypatch):
     ))
     assert window.charge_level_value.text() == "55"
     assert window.charge_level_card.unit_label.text() == "%"
-    assert window.charge_voltage_value.text() == "4.200"
-    assert window.charge_voltage_card.unit_label.text() == "V"
+    assert window.charge_power_card.unit_label.text() == "W"
+    assert window.charge_power_value.text() == "—"
+    assert window.charge_metric_combo.currentIndex() == 0
+    assert window.charge_metric_combo.itemText(2) == "电压 (V)"
     assert window.charge_temperature_value.text() == "33.0"
     assert window.charge_temperature_card.unit_label.text() == "°C"
     assert window.charge_mode_value.text() == "有线充电"
