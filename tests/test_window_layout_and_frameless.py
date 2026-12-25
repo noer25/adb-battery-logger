@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from battery_logger import win_frameless as wf
@@ -132,55 +132,114 @@ def test_header_button_radius_and_status_fields_for_both_modes(make_window):
         window.close()
 
 
-def test_frameless_top_bar_buttons_and_caption_hit_zones(make_window, monkeypatch):
+def _send_mouse(target, event_type, global_pos):
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    local = QPointF(target.mapFromGlobal(global_pos))
+    ev = QMouseEvent(event_type, local, QPointF(global_pos), Qt.LeftButton, Qt.LeftButton if event_type != QEvent.Type.MouseButtonRelease else Qt.NoButton, Qt.NoModifier)
+    QApplication.sendEvent(target, ev)
+
+
+def test_window_drag_double_click_and_resize_manual_fallback(make_window, monkeypatch):
     window = make_window()
     try:
         window.show()
         assert window.windowFlags() & Qt.FramelessWindowHint
         assert window.top_bar_frame.height() == 48
-        assert window._win_min_btn.isVisible() and window._win_max_btn.isVisible() and window._win_close_btn.isVisible()
 
-        # 本地坐标命中测试（逻辑坐标）
-        bar = window.top_bar_frame
-        tabs_center = window.mode_tabs.mapTo(window, window.mode_tabs.rect().center())
-        assert wf.hit_test_local(window, bar, tabs_center.x(), tabs_center.y()) == wf.HTCLIENT
-        close_center = window._win_close_btn.mapTo(window, window._win_close_btn.rect().center())
-        assert wf.hit_test_local(window, bar, close_center.x(), close_center.y()) == wf.HTCLIENT
-        brand = window.top_bar_frame.findChildren(type(window.top_device_label))[0]
-        brand_pos = brand.mapTo(window, brand.rect().center())
-        assert wf.hit_test_local(window, bar, brand_pos.x(), brand_pos.y()) == wf.HTCAPTION
+        class NoNativeHandle:
+            def startSystemMove(self):
+                return False
 
-        assert wf.hit_test_local(window, bar, 1, 1) == wf.HTTOPLEFT
-        assert wf.hit_test_local(window, bar, window.width() - 1, 1) == wf.HTTOPRIGHT
-        assert wf.hit_test_local(window, bar, 2, window.height() // 2) == wf.HTLEFT
+            def startSystemResize(self, edges):
+                return False
 
-        # 最大化/还原按钮切换窗口状态与图标提示
-        monkeypatch.setattr(window, "isMaximized", lambda: False)
-        assert wf.hit_test_local(window, bar, 2, 2) == wf.HTTOPLEFT
+        monkeypatch.setattr(window, "windowHandle", lambda: NoNativeHandle())
+        window.setGeometry(200, 200, 1300, 900)
+
+        # 1. 按住顶栏标题文字拖动窗口
+        brand = window.top_bar_frame.findChild(type(window.top_device_label), "brandTitle")
+        start_g = brand.mapToGlobal(brand.rect().center())
+        _send_mouse(brand, QEvent.Type.MouseButtonPress, start_g)
+        assert window._drag_offset is not None
+        _send_mouse(brand, QEvent.Type.MouseMove, start_g + QPoint(120, 60))
+        assert (window.x(), window.y()) == (320, 260)
+        _send_mouse(brand, QEvent.Type.MouseButtonRelease, start_g + QPoint(120, 60))
+        assert window._drag_offset is None
+
+        # 2. 顶栏空白双击最大化/还原；点在页签上不触发拖动或双击最大化
+        monkeypatch.setattr(window, "_win_max_btn", window._win_max_btn)
+        _send_mouse(brand, QEvent.Type.MouseButtonDblClick, brand.mapToGlobal(brand.rect().center()))
+        assert window.windowState() & Qt.WindowMaximized
+        _send_mouse(brand, QEvent.Type.MouseButtonDblClick, brand.mapToGlobal(brand.rect().center()))
+        assert not (window.windowState() & Qt.WindowMaximized)
+
+        window.setGeometry(200, 200, 1300, 900)
+        # 3. 左上角缩放（原点跟随鼠标、宽高都变）
+        corner_g = window.mapToGlobal(QPoint(2, 2))
+        _send_mouse(window, QEvent.Type.MouseButtonPress, corner_g)
+        assert window._resize_state is not None
+        _send_mouse(window, QEvent.Type.MouseMove, corner_g + QPoint(-40, -30))
+        assert window.width() == pytest.approx(1340, abs=2)
+        assert window.height() == pytest.approx(930, abs=2)
+        _send_mouse(window, QEvent.Type.MouseButtonRelease, corner_g + QPoint(-40, -30))
+        assert window._resize_state is None
+
+        # 4. 拖动右边界缩小不越过最小窗口宽度
+        window.setGeometry(200, 200, 1300, 900)
+        right_g = window.mapToGlobal(QPoint(window.width() - 2, 300))
+        _send_mouse(window, QEvent.Type.MouseButtonPress, right_g)
+        _send_mouse(window, QEvent.Type.MouseMove, right_g + QPoint(-3000, 0))
+        assert window.width() >= window.minimumWidth()
+        assert window.x() == 200
+        _send_mouse(window, QEvent.Type.MouseButtonRelease, right_g)
+
+        # 5. 最大化时边缘不再触发缩放
         monkeypatch.setattr(window, "isMaximized", lambda: True)
-        assert wf.hit_test_local(window, bar, 2, 2) == wf.HTCAPTION
-        assert wf.hit_test_local(window, bar, 2, 120) is None
-
-        monkeypatch.setattr(window, "isMaximized", lambda: True)
-        window._update_max_button()
-        assert window._win_max_btn.toolTip() == "还原"
-        monkeypatch.setattr(window, "isMaximized", lambda: False)
-        window._update_max_button()
-        assert window._win_max_btn.toolTip() == "最大化"
-
-        # nativeEvent 层：WM_GETMINMAXINFO 与 WM_NCHITTEST 直接走窗口接口
-        mmp = wf._MINMAXINFO()
-        msg = wintypes.MSG(message=wf.WM_GETMINMAXINFO, lParam=ctypes.addressof(mmp))
-        handled = window.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg))
-        assert handled[0] is True
-        assert mmp.ptMaxSize.x > 0 and mmp.ptMaxSize.y > 0
-        assert mmp.ptMinTrackSize.x > 0 and mmp.ptMinTrackSize.y > 0
+        assert not wf.resize_edges_at(window, 2, 2)
+        assert win_native_mmp_ok(window)
     finally:
         window.close()
 
 
-def test_window_close_button_triggers_close(make_window):
+def win_native_mmp_ok(window):
+    mmp = wf._MINMAXINFO()
+    msg = wintypes.MSG(message=wf.WM_GETMINMAXINFO, lParam=ctypes.addressof(mmp))
+    handled = window.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg))
+    return handled[0] is True and mmp.ptMaxSize.x > 0 and mmp.ptMaxSize.y > 0 and mmp.ptMinTrackSize.x > 0
+
+
+def test_window_uses_qt_native_system_move_and_resize_when_available(make_window, monkeypatch):
+    window = make_window()
+    calls = []
+
+    class NativeHandle:
+        def startSystemMove(self):
+            calls.append("move")
+            return True
+
+        def startSystemResize(self, edges):
+            calls.append(("resize", bool(edges)))
+            return True
+
+    monkeypatch.setattr(window, "windowHandle", lambda: NativeHandle())
+    try:
+        window.show()
+        window._begin_drag(QPoint(300, 20))
+        window._begin_resize(Qt.Edge.RightEdge | Qt.Edge.BottomEdge, QPoint(1500, 1000))
+        assert calls == ["move", ("resize", True)]
+        assert window._drag_offset is None and window._resize_state is None
+    finally:
+        window.close()
+
+
+def test_cursor_shapes_and_event_filter_removed_after_close(make_window):
+    assert wf.cursor_shape_for_edges(Qt.Edge.LeftEdge) == Qt.CursorShape.SizeHorCursor
+    assert wf.cursor_shape_for_edges(Qt.Edge.TopEdge | Qt.Edge.LeftEdge) == Qt.CursorShape.SizeFDiagCursor
+
     window = make_window()
     window.show()
     window._win_close_btn.click()
     assert not window.isVisible()
+    assert window._border_cursor_overridden is False

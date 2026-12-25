@@ -1,23 +1,11 @@
-"""Windows 无边框窗口的原生支持：拖动标题栏、原生缩放、最大化不遮任务栏、阴影与圆角。"""
+"""Windows 无边框窗口支持：DWM 外观与最大化工作区限制，拖动/缩放由 Qt 系统移动接口驱动。"""
 
 import ctypes
 from ctypes import wintypes
 
-from PySide6.QtWidgets import QComboBox, QLineEdit, QPushButton, QTabBar
+from PySide6.QtCore import Qt
 
-WM_NCHITTEST = 0x0084
 WM_GETMINMAXINFO = 0x0024
-
-HTCLIENT = 1
-HTCAPTION = 2
-HTLEFT = 10
-HTRIGHT = 11
-HTTOP = 12
-HTTOPLEFT = 13
-HTTOPRIGHT = 14
-HTBOTTOM = 15
-HTBOTTOMLEFT = 16
-HTBOTTOMRIGHT = 17
 
 GWL_STYLE = -16
 WS_SYSMENU = 0x00080000
@@ -28,6 +16,7 @@ WS_THICKFRAME = 0x00040000
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
 MONITOR_DEFAULTTONEAREST = 2
+BORDER_HIT_PX = 7
 
 
 class _POINT(ctypes.Structure):
@@ -92,53 +81,6 @@ def apply_frameless_attributes(hwnd: int) -> None:
         pass
 
 
-def hit_test_local(window, top_bar_widget, local_x: float, local_y: float, border_px: int = 6) -> int | None:
-    if not window.isMaximized():
-        left = local_x < border_px
-        right = local_x >= window.width() - border_px
-        top = local_y < border_px
-        bottom = local_y >= window.height() - border_px
-        if top and left:
-            return HTTOPLEFT
-        if top and right:
-            return HTTOPRIGHT
-        if bottom and left:
-            return HTBOTTOMLEFT
-        if bottom and right:
-            return HTBOTTOMRIGHT
-        if left:
-            return HTLEFT
-        if right:
-            return HTRIGHT
-        if top:
-            return HTTOP
-        if bottom:
-            return HTBOTTOM
-
-    if top_bar_widget is not None and top_bar_widget.geometry().contains(int(round(local_x)), int(round(local_y))):
-        widget = window.childAt(int(round(local_x)), int(round(local_y)))
-        while widget is not None:
-            if isinstance(widget, (QPushButton, QTabBar, QLineEdit, QComboBox)):
-                return HTCLIENT
-            if widget is top_bar_widget:
-                break
-            widget = widget.parentWidget()
-        return HTCAPTION
-    return None
-
-
-def hit_test(window, top_bar_widget, lparam: int, border_px: int = 6) -> int | None:
-    """WM_NCHITTEST 的屏幕坐标是物理像素；用 ScreenToClient 后除以 DPR 转成 Qt 窗口内逻辑坐标。"""
-    if not window.winId():
-        return None
-    sx = ctypes.c_short(lparam & 0xFFFF).value
-    sy = ctypes.c_short((lparam >> 16) & 0xFFFF).value
-    pt = wintypes.POINT(sx, sy)
-    ctypes.windll.user32.ScreenToClient(wintypes.HWND(int(window.winId())), ctypes.byref(pt))
-    dpr = float(window.devicePixelRatioF() or 1.0)
-    return hit_test_local(window, top_bar_widget, pt.x / dpr, pt.y / dpr, border_px)
-
-
 def apply_minmax_info(window, lparam: int) -> None:
     info = _MINMAXINFO.from_address(int(lparam))
     user32 = ctypes.windll.user32
@@ -170,13 +112,44 @@ def apply_minmax_info(window, lparam: int) -> None:
     info.ptMinTrackSize.y = max(1, int(round(window.minimumHeight() * dpr)))
 
 
-def handle_native_message(window, top_bar_widget, message) -> tuple[bool, int] | None:
+def handle_native_message(window, message) -> tuple[bool, int] | None:
     msg = wintypes.MSG.from_address(int(message))
-    if msg.message == WM_NCHITTEST:
-        ht = hit_test(window, top_bar_widget, int(msg.lParam))
-        if ht is not None:
-            return (True, ht)
-    elif msg.message == WM_GETMINMAXINFO:
+    if msg.message == WM_GETMINMAXINFO:
         apply_minmax_info(window, int(msg.lParam))
         return (True, 0)
+    return None
+
+
+def resize_edges_at(window, local_x: float, local_y: float, border_px: int = BORDER_HIT_PX):
+    """返回窗口边缘命中位（Qt.Edge 组合）；最大化时返回空边集合。"""
+    empty = Qt.Edge(0)
+    if window.isMaximized():
+        return empty
+    edges = empty
+    w = window.width()
+    h = window.height()
+    if local_x < border_px:
+        edges = edges | Qt.Edge.LeftEdge
+    elif local_x >= w - border_px:
+        edges = edges | Qt.Edge.RightEdge
+    if local_y < border_px:
+        edges = edges | Qt.Edge.TopEdge
+    elif local_y >= h - border_px:
+        edges = edges | Qt.Edge.BottomEdge
+    return edges
+
+
+def cursor_shape_for_edges(edges) -> Qt.CursorShape | None:
+    left = bool(edges & Qt.Edge.LeftEdge)
+    right = bool(edges & Qt.Edge.RightEdge)
+    top = bool(edges & Qt.Edge.TopEdge)
+    bottom = bool(edges & Qt.Edge.BottomEdge)
+    if (top and left) or (bottom and right):
+        return Qt.CursorShape.SizeFDiagCursor
+    if (top and right) or (bottom and left):
+        return Qt.CursorShape.SizeBDiagCursor
+    if left or right:
+        return Qt.CursorShape.SizeHorCursor
+    if top or bottom:
+        return Qt.CursorShape.SizeVerCursor
     return None

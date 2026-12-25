@@ -7,8 +7,8 @@ from datetime import datetime
 from pathlib import Path
 
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QTimer, Qt
-from PySide6.QtGui import QColor, QFont, QIcon, QPalette
+from PySide6.QtCore import QEvent, QPoint, QRect, QTimer, Qt
+from PySide6.QtGui import QColor, QCursor, QFont, QIcon, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -48,7 +48,6 @@ from .charging import (
 from .exporter import export_charging_session, export_session
 from . import win_frameless
 from .pairing_dialog import PairingDialog
-from .power import POWER_CARD_TOOLTIP, latest_power_watts, compute_power_series
 from .paths import exports_root, resource_path
 from .session import RecordingSession, _elapsed_between, now_cn
 from .settings import SettingsStore
@@ -164,6 +163,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self._frameless_configured = False
+        self._drag_offset: QPoint | None = None
+        self._resize_state = None
+        self._border_cursor_overridden = False
+        self._border_cursor_shape = None
         self.setWindowTitle("ADB 电量记录仪")
         self.setWindowIcon(QIcon(str(resource_path("assets", "icons", "app.png"))))
         self.resize(1440, 900)
@@ -230,12 +233,138 @@ class MainWindow(QMainWindow):
         if sys.platform == "win32" and message:
             try:
                 self._ensure_frameless_configured()
-                handled = win_frameless.handle_native_message(self, getattr(self, "top_bar_frame", None), message)
+                handled = win_frameless.handle_native_message(self, message)
                 if handled is not None:
                     return handled
             except Exception:
                 pass
         return super().nativeEvent(eventType, message)
+
+    def _in_top_bar(self, local: QPoint) -> bool:
+        bar = getattr(self, "top_bar_frame", None)
+        if bar is None:
+            return False
+        return bar.rect().contains(bar.mapFromGlobal(self.mapToGlobal(local)))
+
+    def _point_on_interactive(self, local: QPoint) -> bool:
+        widget = self.childAt(local)
+        while widget is not None and widget is not self:
+            if isinstance(widget, (QPushButton, QTabBar, QLineEdit, QComboBox)):
+                return True
+            widget = widget.parentWidget()
+        return False
+
+    def _begin_drag(self, global_pos: QPoint) -> None:
+        self._drag_offset = None
+        if self.isMaximized():
+            return
+        handle = self.windowHandle()
+        if handle is not None:
+            try:
+                if handle.startSystemMove():
+                    return
+            except Exception:
+                pass
+        self._drag_offset = global_pos - self.pos()
+
+    def _begin_resize(self, edges, global_pos: QPoint) -> None:
+        self._resize_state = None
+        if not edges or self.isMaximized():
+            return
+        handle = self.windowHandle()
+        if handle is not None:
+            try:
+                if handle.startSystemResize(edges):
+                    return
+            except Exception:
+                pass
+        self._resize_state = (edges, QRect(self.geometry()), global_pos)
+
+    def _apply_manual_resize(self, global_pos: QPoint) -> None:
+        if not self._resize_state:
+            return
+        edges, geom, start_global = self._resize_state
+        dx = global_pos.x() - start_global.x()
+        dy = global_pos.y() - start_global.y()
+        min_w = max(1, self.minimumWidth())
+        min_h = max(1, self.minimumHeight())
+        left, top, right, bottom = geom.left(), geom.top(), geom.right(), geom.bottom()
+        if edges & Qt.Edge.LeftEdge:
+            left = min(right - min_w + 1, left + dx)
+        elif edges & Qt.Edge.RightEdge:
+            right = max(left + min_w - 1, right + dx)
+        if edges & Qt.Edge.TopEdge:
+            top = min(bottom - min_h + 1, top + dy)
+        elif edges & Qt.Edge.BottomEdge:
+            bottom = max(top + min_h - 1, bottom + dy)
+        self.setGeometry(QRect(left, top, right - left + 1, bottom - top + 1))
+
+    def _set_border_cursor(self, shape) -> None:
+        if shape is None:
+            self._clear_border_cursor()
+            return
+        if self._border_cursor_overridden and self._border_cursor_shape != shape:
+            QApplication.restoreOverrideCursor()
+            self._border_cursor_overridden = False
+        if not self._border_cursor_overridden:
+            QApplication.setOverrideCursor(QCursor(shape))
+            self._border_cursor_overridden = True
+            self._border_cursor_shape = shape
+
+    def _clear_border_cursor(self) -> None:
+        if self._border_cursor_overridden:
+            QApplication.restoreOverrideCursor()
+            self._border_cursor_overridden = False
+            self._border_cursor_shape = None
+
+    def eventFilter(self, watched, event) -> bool:
+        if self._closing or not isinstance(watched, QWidget) or not (watched is self or self.isAncestorOf(watched)):
+            return super().eventFilter(watched, event)
+
+        event_type = event.type()
+        if event_type == QEvent.Type.Leave and watched is self:
+            self._clear_border_cursor()
+            return False
+
+        if event_type == QEvent.Type.MouseMove and self._drag_offset is not None:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            return True
+        if event_type == QEvent.Type.MouseMove and self._resize_state is not None:
+            self._apply_manual_resize(event.globalPosition().toPoint())
+            return True
+        if event_type == QEvent.Type.MouseButtonRelease and (self._drag_offset is not None or self._resize_state is not None):
+            self._drag_offset = None
+            self._resize_state = None
+            return True
+
+        if event_type not in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseMove):
+            return super().eventFilter(watched, event)
+
+        local = self.mapFromGlobal(event.globalPosition().toPoint())
+        edges = win_frameless.resize_edges_at(self, local.x(), local.y())
+
+        if event_type == QEvent.Type.MouseMove:
+            self._set_border_cursor(win_frameless.cursor_shape_for_edges(edges))
+            return False
+
+        if event.button() != Qt.LeftButton:
+            return super().eventFilter(watched, event)
+
+        if event_type == QEvent.Type.MouseButtonPress:
+            if edges:
+                self._begin_resize(edges, event.globalPosition().toPoint())
+                return True
+            if self._in_top_bar(local) and not self._point_on_interactive(local) and not self.isMaximized():
+                self._begin_drag(event.globalPosition().toPoint())
+                return True
+            return False
+
+        if event_type == QEvent.Type.MouseButtonDblClick:
+            if self._in_top_bar(local) and not self._point_on_interactive(local):
+                self._drag_offset = None
+                self._toggle_maximize()
+                return True
+        return super().eventFilter(watched, event)
 
     def _toggle_maximize(self) -> None:
         if self.isMaximized():
@@ -273,6 +402,9 @@ class MainWindow(QMainWindow):
         body.addWidget(self._build_right_panel(), 1)
         body.addWidget(self._build_log_panel(), 0)
         root.addLayout(body, 1)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         self._sync_state_controls()
 
     def _build_top_bar(self) -> QWidget:
@@ -1166,36 +1298,34 @@ class MainWindow(QMainWindow):
         )
 
         self.charge_level_card = StatCard("当前电量", "%", "等待采集", tone="green")
-        self.charge_power_card = StatCard("充电功率", "W", "电池侧估算均值")
-        self.charge_power_card.setToolTip(POWER_CARD_TOOLTIP)
+        self.charge_voltage_card = StatCard("电压", "V", "等待采集")
         self.charge_temperature_card = StatCard("温度", "°C", "等待采集")
         self.charge_mode_card = StatCard("充电状态", "", "等待采集")
         self.charge_duration_card = StatCard("本次充电时长", "", "等待充电事件")
         self.charge_level_value = self.charge_level_card.value_label
-        self.charge_power_value = self.charge_power_card.value_label
+        self.charge_voltage_value = self.charge_voltage_card.value_label
         self.charge_temperature_value = self.charge_temperature_card.value_label
         self.charge_mode_value = self.charge_mode_card.value_label
         self.charge_duration_value = self.charge_duration_card.value_label
         layout.addLayout(self._stat_row([
             self.charge_level_card,
-            self.charge_power_card,
+            self.charge_voltage_card,
             self.charge_temperature_card,
             self.charge_mode_card,
             self.charge_duration_card,
         ]))
 
         self.charge_metric_combo = QComboBox()
-        self.charge_metric_combo.addItems(["充电功率 (W)", "电量 (%)", "电压 (V)", "温度 (°C)"])
-        self.charge_metric_combo.setToolTip("默认显示充电功率（电池侧窗口均值估算）；可切换回电压等指标")
+        self.charge_metric_combo.addItems(["电量 (%)", "电压 (V)", "温度 (°C)"])
         self.charge_metric_combo.currentIndexChanged.connect(self.refresh_charge_plot)
         card, _combo, self.charge_plot_widget, self.charge_points_label, self.charge_plot_state_label = self._plot_panel(
             "sliders",
             "实时曲线",
             "REAL-TIME CHARGING TELEMETRY",
             self.charge_metric_combo,
-            "充电功率 (W)",
+            "电量 (%)",
             GREEN,
-            "充电功率 (W)",
+            "电量 (%)",
             "本次记录经过时间 (s)",
         )
         self.charge_curve = self.charge_plot_widget.plot([], [], pen=pg.mkPen(GREEN, width=2.2), connect="finite")
@@ -2279,7 +2409,7 @@ class MainWindow(QMainWindow):
         self._charge_seen_power_connected = False
         for label in (
             self.charge_level_value,
-            self.charge_power_value,
+            self.charge_voltage_value,
             self.charge_temperature_value,
             self.charge_mode_value,
             self.charge_duration_value,
@@ -2288,7 +2418,7 @@ class MainWindow(QMainWindow):
         self.charge_curve.setData([], [])
         self._clear_charge_speed_curve()
         self.charge_level_card.set_value("—", "等待首次采样")
-        self.charge_power_card.set_value("—", "电池侧估算均值", tone="muted")
+        self.charge_voltage_card.set_value("—", "等待首次采样")
         self.charge_temperature_card.set_value("—", "等待首次采样")
         self.charge_mode_card.set_value("—", "等待首次采样")
         self.charge_duration_card.set_value("—", "等待充电事件")
@@ -2360,14 +2490,10 @@ class MainWindow(QMainWindow):
         else:
             level_text = f"{level:.0f}" if float(level).is_integer() else f"{level:.1f}"
         self.charge_level_card.set_value(level_text, f"{reading.status} · 第 {count} 次采样", tone="green")
-        latest_sample = self.charge_session.samples[-1]
-        power_w = latest_power_watts(self.charge_history)
-        if not latest_sample.get("charging"):
-            self.charge_power_card.set_value("0.0", "未在充电", tone="muted")
-        elif power_w is None:
-            self.charge_power_card.set_value("—", "均值估算中（积累样本）", tone="muted")
-        else:
-            self.charge_power_card.set_value(f"{power_w:.2f}", "电池侧估算 · 窗口均值", tone="green")
+        self.charge_voltage_card.set_value(
+            f"{reading.voltage_mv / 1000:.3f}" if reading.voltage_mv is not None else "—",
+            f"最新读数 · {now_cn():%H:%M:%S}",
+        )
         self.charge_temperature_card.set_value(
             f"{reading.temperature_c:.1f}" if reading.temperature_c is not None else "—",
             "电池温度",
@@ -2493,14 +2619,10 @@ class MainWindow(QMainWindow):
         metric = self.charge_metric_combo.currentIndex()
         x = [sample["elapsed_seconds"] for sample in self.charge_history]
         if metric == 0:
-            y = [p if p is not None else math.nan for p in compute_power_series(self.charge_history)]
-            self.charge_plot_widget.setLabel("left", "充电功率 (W)")
-            self._set_plot_y_range(self.charge_plot_widget, x, y, padding_ratio=0.12, min_span=2.0)
-        elif metric == 1:
             y = [sample["level"] if sample.get("level") is not None else math.nan for sample in self.charge_history]
             self.charge_plot_widget.setLabel("left", "电量 (%)")
             self._set_plot_y_range(self.charge_plot_widget, x, y, clamp=(0.0, 100.0), padding_ratio=0.06, min_span=4.0)
-        elif metric == 2:
+        elif metric == 1:
             y = [sample["voltage_mv"] / 1000 if sample.get("voltage_mv") is not None else math.nan for sample in self.charge_history]
             self.charge_plot_widget.setLabel("left", "电压 (V)")
             self._set_plot_y_range(self.charge_plot_widget, x, y, padding_ratio=0.12, min_span=0.05)
@@ -2716,6 +2838,10 @@ class MainWindow(QMainWindow):
             self._stop_battery_worker(self.charge_worker)
         self._stop_battery_worker(self.worker)
         self._stop_action_worker()
+        self._clear_border_cursor()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
         self.save_settings()
         event.accept()
 
