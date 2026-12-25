@@ -48,6 +48,7 @@ class ADBClient:
     def __init__(self, adb_path: Path | str | None = None, cancel_event=None):
         self.adb_path = Path(adb_path) if adb_path else find_adb()
         self.cancel_event = cancel_event
+        self._charging_stats_supported: bool | None = None
 
     def _cancelled(self) -> bool:
         return self.cancel_event is not None and self.cancel_event.is_set()
@@ -205,12 +206,19 @@ class ADBClient:
         return self.run(["-s", serial, "shell", "getprop", "ro.product.model"], timeout=10).strip()
 
     def read_charging_stats(self, serial: str) -> dict:
-        """读取系统充电统计（Android 14+ 支持）；不支持或失败时返回空字典，不影响主采样。"""
+        """读取系统充电统计（部分 Android 14+ 支持）；确认设备不支持后本会话内跳过重复调用。"""
+        if self._charging_stats_supported is False:
+            return {}
         try:
             output = self.run(["-s", serial, "shell", "cmd", "battery", "get-charging-stats"], timeout=8)
-        except ADBError:
+        except ADBError as exc:
+            message = str(exc).lower()
+            if "unknown command" in message or "can't find service" in message:
+                self._charging_stats_supported = False
             return {}
-        if "can't find service" in output.lower() or "unknown command" in output.lower():
+        lowered = output.lower()
+        if "can't find service" in lowered or "unknown command" in lowered:
+            self._charging_stats_supported = False
             return {}
         return parse_charging_stats(output)
 

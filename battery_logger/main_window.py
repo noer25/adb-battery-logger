@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pyqtgraph as pg
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPalette
 from PySide6.QtWidgets import (
     QApplication,
@@ -46,6 +46,7 @@ from .charging import (
     power_mode,
 )
 from .exporter import export_charging_session, export_session
+from . import win_frameless
 from .pairing_dialog import PairingDialog
 from .paths import exports_root, resource_path
 from .session import RecordingSession, _elapsed_between, now_cn
@@ -103,6 +104,11 @@ def _format_clock(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{sec:02d}"
 
 
+def _soft_wrap_path(text: str) -> str:
+    """在路径分隔符后插入不可见断行点，避免长路径的单个“单词”撑大侧栏最小宽度。"""
+    return text.replace("\\", "\\\u200b").replace("/", "/\u200b").replace("_", "_\u200b")
+
+
 def _style_chart(widget: pg.PlotWidget, y_text: str = "", x_text: str = "") -> None:
     """把 pyqtgraph 图表统一成浅色卡片风格：细网格、无右边框、灰蓝文字。"""
     plot = widget.getPlotItem()
@@ -155,6 +161,8 @@ def flash_window_without_foreground(hwnd: int, flash_times: int = 5) -> bool:
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        self.setWindowFlag(Qt.FramelessWindowHint, True)
+        self._frameless_configured = False
         self.setWindowTitle("ADB 电量记录仪")
         self.setWindowIcon(QIcon(str(resource_path("assets", "icons", "app.png"))))
         self.resize(1440, 900)
@@ -200,6 +208,49 @@ class MainWindow(QMainWindow):
         if self.template_manager.load_warning:
             self.log(self.template_manager.load_warning)
 
+    def _ensure_frameless_configured(self) -> None:
+        if self._frameless_configured or sys.platform != "win32":
+            return
+        hwnd = int(self.winId())
+        if hwnd:
+            self._frameless_configured = True
+            win_frameless.apply_frameless_attributes(hwnd)
+
+    def showEvent(self, event) -> None:
+        self._ensure_frameless_configured()
+        super().showEvent(event)
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._update_max_button()
+        super().changeEvent(event)
+
+    def nativeEvent(self, eventType, message):
+        if sys.platform == "win32" and message:
+            try:
+                self._ensure_frameless_configured()
+                handled = win_frameless.handle_native_message(self, getattr(self, "top_bar_frame", None), message)
+                if handled is not None:
+                    return handled
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
+    def _toggle_maximize(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self._update_max_button()
+
+    def _update_max_button(self) -> None:
+        button = getattr(self, "_win_max_btn", None)
+        if button is None:
+            return
+        maximized = self.isMaximized()
+        button.setIcon(icon("win-restore" if maximized else "win-max", "#4A566B", 14))
+        button.setToolTip("还原" if maximized else "最大化")
+
     def _build_ui(self) -> None:
         self._apply_stylesheet()
         central = QWidget()
@@ -226,10 +277,11 @@ class MainWindow(QMainWindow):
     def _build_top_bar(self) -> QWidget:
         bar = QFrame()
         bar.setObjectName("topBar")
-        bar.setFixedHeight(50)
+        bar.setFixedHeight(48)
+        self.top_bar_frame = bar
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(16, 0, 14, 0)
-        layout.setSpacing(10)
+        layout.setContentsMargins(14, 0, 6, 0)
+        layout.setSpacing(8)
 
         logo = QLabel()
         logo.setFixedSize(24, 24)
@@ -275,6 +327,34 @@ class MainWindow(QMainWindow):
         self.top_device_pill = pill_label("muted", "未连接")
         chip_layout.addWidget(self.top_device_pill, 0, Qt.AlignVCenter)
         layout.addWidget(chip, 0, Qt.AlignVCenter)
+
+        layout.addSpacing(6)
+        self._win_min_btn = QPushButton()
+        self._win_min_btn.setObjectName("windowMinButton")
+        self._win_min_btn.setFixedSize(42, 32)
+        self._win_min_btn.setIcon(icon("win-min", "#4A566B", 14))
+        self._win_min_btn.setToolTip("最小化")
+        self._win_min_btn.setCursor(Qt.PointingHandCursor)
+        self._win_min_btn.clicked.connect(self.showMinimized)
+
+        self._win_max_btn = QPushButton()
+        self._win_max_btn.setObjectName("windowMaxButton")
+        self._win_max_btn.setFixedSize(42, 32)
+        self._win_max_btn.setIcon(icon("win-max", "#4A566B", 14))
+        self._win_max_btn.setToolTip("最大化")
+        self._win_max_btn.setCursor(Qt.PointingHandCursor)
+        self._win_max_btn.clicked.connect(self._toggle_maximize)
+
+        self._win_close_btn = QPushButton()
+        self._win_close_btn.setObjectName("windowCloseButton")
+        self._win_close_btn.setFixedSize(42, 32)
+        self._win_close_btn.setIcon(icon("win-close", "#D00026", 14))
+        self._win_close_btn.setToolTip("关闭")
+        self._win_close_btn.setCursor(Qt.PointingHandCursor)
+        self._win_close_btn.clicked.connect(self.close)
+
+        for button in (self._win_min_btn, self._win_max_btn, self._win_close_btn):
+            layout.addWidget(button, 0, Qt.AlignVCenter)
         return bar
 
     def _side_scroll(self, widget: QWidget) -> QScrollArea:
@@ -434,6 +514,8 @@ class MainWindow(QMainWindow):
             self.backup_status = QLabel("开始测试后显示自动备份位置")
             self.backup_status.setObjectName("statusText")
             self.backup_status.setWordWrap(True)
+            self.backup_status.setMinimumWidth(0)
+            self.backup_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
             self.backup_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
             layout.addWidget(self.backup_status)
 
@@ -512,10 +594,10 @@ class MainWindow(QMainWindow):
             self.charge_auto_stop_checkbox.setToolTip("开启后，最新采样显示手机已不再连接电源时，将自动停止充电记录并保存已采集数据。")
             self.charge_auto_stop_checkbox.toggled.connect(self.save_settings)
             for toggle in (self.charge_follow_checkbox, self.charge_auto_stop_checkbox):
-                toggle.setFixedWidth(264)
-                toggle.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-                toggle.setMinimumHeight(toggle.heightForWidth(264))
-                layout.addWidget(toggle, 0, Qt.AlignHCenter)
+                toggle.setMinimumWidth(0)
+                toggle.setMaximumWidth(264)
+                toggle.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+                layout.addWidget(toggle)
 
             layout.addSpacing(4)
             layout.addWidget(section_label("记录控制"))
@@ -527,6 +609,8 @@ class MainWindow(QMainWindow):
             self.charge_backup_status = QLabel("开始记录后显示自动备份位置")
             self.charge_backup_status.setObjectName("statusText")
             self.charge_backup_status.setWordWrap(True)
+            self.charge_backup_status.setMinimumWidth(0)
+            self.charge_backup_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
             self.charge_backup_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
             layout.addWidget(self.charge_backup_status)
 
@@ -683,10 +767,10 @@ class MainWindow(QMainWindow):
         card_layout.addLayout(row)
 
     def _header_bar(self, spec: tuple[str, str], info: list[tuple[str, str]]) -> QFrame:
-        """页面顶栏：红色主操作胶囊 + 计时 + 信息块（第一个信息块承载运行状态）。"""
+        """页面顶栏：红色主操作按钮 + 计时块 + 独立运行状态块 + 采样/阶段（或事件）信息块。"""
         key, scope = spec
         card, bar = card_frame()
-        bar.setContentsMargins(14, 8, 12, 8)
+        bar.setContentsMargins(14, 10, 14, 10)
         bar.setSpacing(4)
         top = QHBoxLayout()
         top.setSpacing(10)
@@ -709,18 +793,22 @@ class MainWindow(QMainWindow):
         top.addSpacing(4)
 
         timer = HeaderTimer("当前阶段用时", self)
-        widgets: list[HeaderInfo] = [timer]
+        status_info = HeaderInfo("运行状态" if key == "discharge" else "记录状态", "待机", self)
+        status_info.setMinimumWidth(64)
         infos: dict[str, HeaderInfo] = {}
+        info_widgets: list[HeaderInfo] = []
         for caption, value in info:
             widget = HeaderInfo(caption, value, self)
             infos[caption] = widget
-            widgets.append(widget)
+            info_widgets.append(widget)
+        widgets: list = [timer, status_info, *info_widgets]
         for index, widget in enumerate(widgets):
             if index > 0:
                 sep = field_label("·")
-                sep.setContentsMargins(0, 12, 0, 0)
+                sep.setAlignment(Qt.AlignCenter)
+                sep.setFixedWidth(10)
                 top.addWidget(sep, 0, Qt.AlignVCenter)
-            top.addWidget(widget)
+            top.addWidget(widget, 0, Qt.AlignVCenter)
         top.addStretch(1)
         bar.addLayout(top)
         if not hasattr(self, "_page_headers"):
@@ -731,7 +819,7 @@ class MainWindow(QMainWindow):
             "stage_button": stage_button,
             "timer": timer,
             "infos": infos,
-            "status": widgets[1] if len(widgets) > 1 else timer,
+            "status": status_info,
         }
         return card
 
@@ -847,8 +935,11 @@ class MainWindow(QMainWindow):
                 header["timer"].caption.setText("当前阶段用时")
                 header["infos"]["已记录采样"].set_value("—")
                 header["infos"]["当前阶段"].set_value("—")
-            set_property(header["status"].caption, "tone", "green" if (active and session.stage_active) else ("amber" if active else "muted"))
-            header["status"].caption.setText("运行状态")
+            stage_running = bool(active and session is not None and session.stage_active)
+            status_text = "采集中" if stage_running else ("阶段暂停" if active else "待机")
+            status_tone = "green" if stage_running else ("amber" if active else "muted")
+            header["status"].set_value(status_text)
+            set_property(header["status"].value, "tone", status_tone)
 
         header = headers.get("charging")
         if header:
@@ -862,14 +953,15 @@ class MainWindow(QMainWindow):
                 header["timer"].set_value(_format_clock(elapsed))
                 header["timer"].caption.setText("本次充电时长" if active and session.active_event is not None else "本次记录时长")
                 header["infos"]["已记录采样"].set_value(f"{len(session.samples)} 条")
-                header["infos"]["充电事件"].set_value(f"{len(session.events)} 次")
+                event_count = len(session.events) + (1 if session.active_event is not None else 0)
+                header["infos"]["充电事件"].set_value(f"{event_count} 次")
             else:
                 header["timer"].set_value("00:00:00")
                 header["timer"].caption.setText("本次充电时长")
                 header["infos"]["已记录采样"].set_value("—")
                 header["infos"]["充电事件"].set_value("—")
-            set_property(header["status"].caption, "tone", "green" if active else "muted")
-            header["status"].caption.setText("记录状态")
+            header["status"].set_value("记录中" if active else "待机")
+            set_property(header["status"].value, "tone", "green" if active else "muted")
 
     def _stat_row(self, cards: list) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -1640,7 +1732,8 @@ class MainWindow(QMainWindow):
         self.template_settings_button.setEnabled(False)
         self.interval_combo.setEnabled(False)
         self.connection_status.setText(f"正在采集：{self.serial}")
-        self.backup_status.setText(f"自动备份：{self.session.directory}")
+        self.backup_status.setText(_soft_wrap_path(f"自动备份：{self.session.directory}"))
+        self.backup_status.setToolTip(str(self.session.directory))
         self.log(f"开始 {config.display_name}，采样间隔 {self.interval_combo.currentData()} 秒，当前阶段：{self.session.current_stage_name}（计划 {format_duration(self.session.stage_durations_minutes[0])}）。")
         self._tick()
         self.save_settings()
@@ -1934,6 +2027,7 @@ class MainWindow(QMainWindow):
             self.begin_stage_button.setEnabled(True)
             if self.worker is not None:
                 self.worker.set_paused(True)
+            self._refresh_header_context()
             self.log(f"本阶段已结束，测试已暂停。请切换手机应用后，点击“开始下一阶段”继续记录：{next_stage_name}。")
             QApplication.beep()
             self._flash_taskbar()
@@ -2220,7 +2314,8 @@ class MainWindow(QMainWindow):
         self._sync_state_controls()
         self._update_plot_footer(self.charge_points_label, self.charge_plot_state_label, 0, True)
         self.charge_connection_status.setText(f"正在记录：{self.serial}\n设备：{model}")
-        self.charge_backup_status.setText(f"自动备份：{self.charge_session.directory}")
+        self.charge_backup_status.setText(_soft_wrap_path(f"自动备份：{self.charge_session.directory}"))
+        self.charge_backup_status.setToolTip(str(self.charge_session.directory))
         self.charge_status.setText("正在等待首次采样……")
         self.charge_log(
             f"开始充电记录（{model}），采样间隔 {self.charge_interval_combo.currentData()} 秒。"

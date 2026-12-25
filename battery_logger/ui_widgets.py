@@ -152,10 +152,11 @@ class HeaderTimer(QFrame):
 
     def __init__(self, caption: str, parent=None):
         super().__init__(parent)
+        self.setMinimumHeight(42)
         self.setStyleSheet("QFrame { background: transparent; border: none; }")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(1)
+        layout.setContentsMargins(0, 1, 0, 1)
+        layout.setSpacing(3)
         self.caption = QLabel(caption)
         self.caption.setObjectName("headerCap")
         self.value = QLabel("00:00:00")
@@ -173,10 +174,11 @@ class HeaderInfo(QFrame):
 
     def __init__(self, caption: str, value: str = "—", parent=None):
         super().__init__(parent)
+        self.setMinimumHeight(40)
         self.setStyleSheet("QFrame { background: transparent; border: none; }")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(1)
+        layout.setContentsMargins(0, 1, 0, 1)
+        layout.setSpacing(3)
         self.caption = QLabel(caption)
         self.caption.setObjectName("headerCap")
         self.value = QLabel(value)

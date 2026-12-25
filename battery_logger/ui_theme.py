@@ -179,6 +179,18 @@ def _paint_icon(painter: QPainter, name: str, color: str, size: float) -> None:
         painter.setPen(Qt.NoPen)
         painter.setBrush(fill)
         painter.drawEllipse(QPointF(12, 18.2), 1.5, 1.5)
+    elif name == "win-min":
+        painter.drawLine(QPointF(5, 12), QPointF(19, 12))
+    elif name == "win-max":
+        painter.drawRect(QRectF(5, 5, 14, 14))
+    elif name == "win-restore":
+        painter.drawRect(QRectF(4, 8, 11, 12))
+        painter.drawPolyline(QPolygonF([
+            QPointF(15, 8), QPointF(15, 4), QPointF(20, 4), QPointF(20, 16), QPointF(15, 16),
+        ]))
+    elif name == "win-close":
+        painter.drawLine(QPointF(6, 6), QPointF(18, 18))
+        painter.drawLine(QPointF(18, 6), QPointF(6, 18))
     elif name == "dot":
         painter.setPen(Qt.NoPen)
         painter.setBrush(fill)
@@ -541,7 +553,7 @@ QPushButton#primaryButton:pressed { background: $red_pressed; }
 QPushButton#primaryButton:disabled { background: #F3B8C2; border-color: #F3B8C2; color: #FFF5F6; }
 QPushButton#startButton {
     background: $red; border: 1px solid $red; color: #FFFFFF;
-    border-radius: 18px; padding: 8px 20px; font-size: 13px; font-weight: 700;
+    border-radius: 8px; padding: 8px 20px; font-size: 13px; font-weight: 700;
 }
 QPushButton#startButton:hover { background: $red_hover; border-color: $red_hover; }
 QPushButton#startButton:pressed { background: $red_pressed; }
@@ -626,6 +638,19 @@ QMessageBox QPushButton:default:hover { background: $red_hover; }
 QScrollArea#dialogScroll { background: transparent; border: none; }
 QWidget#dialogScrollContent { background: transparent; }
 QDialog QFrame#softCard { background: $surface_soft; }
+QPushButton#windowMinButton, QPushButton#windowMaxButton, QPushButton#windowCloseButton {
+    background: transparent; border: 1px solid transparent; border-radius: 8px;
+    padding: 0px; margin: 0px;
+}
+QPushButton#windowMinButton:hover, QPushButton#windowMaxButton:hover {
+    background: #EEF2F8; border-color: #E0E6F0;
+}
+QPushButton#windowCloseButton:hover {
+    background: #FDE8EC; border-color: #F5C2CB;
+}
+QLabel#headerValue[tone="green"] { color: #0E8C5E; }
+QLabel#headerValue[tone="amber"] { color: #B07400; }
+QLabel#headerValue[tone="muted"] { color: #26324A; }
 """
 )
 
