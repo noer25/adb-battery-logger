@@ -38,7 +38,7 @@ class PairingDialog(QDialog):
 
         heading = QHBoxLayout()
         heading.setSpacing(8)
-        heading.addWidget(icon_label("link", "#E4002B", 16))
+        heading.addWidget(icon_label("link", "@accent", 16))
         title = QLabel("无线 ADB 配对引导")
         title.setObjectName("dialogTitle")
         heading.addWidget(title)

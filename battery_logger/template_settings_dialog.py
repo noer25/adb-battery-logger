@@ -43,7 +43,7 @@ class TemplateSettingsDialog(QDialog):
 
         heading = QHBoxLayout()
         heading.setSpacing(8)
-        heading.addWidget(icon_label("sliders", "#E4002B", 16))
+        heading.addWidget(icon_label("sliders", "@accent", 16))
         title_label = QLabel(title)
         title_label.setObjectName("dialogTitle")
         heading.addWidget(title_label)

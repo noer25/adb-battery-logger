@@ -16,7 +16,14 @@ DEFAULT_SETTINGS = {
     "charge_follow_up": True,
     "charge_auto_stop": True,
     "active_mode": "discharge",
+    "theme": "RED",
 }
+
+
+def _normalize_theme(value: object) -> str:
+    if isinstance(value, str) and value.strip().upper() in {"RED", "BLUE"}:
+        return value.strip().upper()
+    return "RED"
 
 
 class SettingsStore:
@@ -30,13 +37,16 @@ class SettingsStore:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return dict(DEFAULT_SETTINGS)
-            return {**DEFAULT_SETTINGS, **data}
+            merged = {**DEFAULT_SETTINGS, **data}
+            merged["theme"] = _normalize_theme(merged.get("theme"))
+            return merged
         except (OSError, json.JSONDecodeError):
             return dict(DEFAULT_SETTINGS)
 
     def save(self, values: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         merged = {**DEFAULT_SETTINGS, **values}
+        merged["theme"] = _normalize_theme(merged.get("theme"))
         # 配对码属于一次性敏感信息，不写入设置。
         merged.pop("pairing_code", None)
         temp_path = self.path.with_suffix(".tmp")

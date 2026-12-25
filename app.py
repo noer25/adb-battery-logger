@@ -7,13 +7,14 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from battery_logger.adb import find_adb
 from battery_logger.main_window import MainWindow
 from battery_logger.paths import resource_path
+from battery_logger.settings import SettingsStore
 from battery_logger.templates import TemplateManager
 from battery_logger.ui_theme import apply_application_theme
 
 
 def main() -> int:
     app = QApplication(sys.argv)
-    apply_application_theme(app)
+    apply_application_theme(app, SettingsStore().load().get("theme", "RED"))
     app.setApplicationName("ADB 电量记录仪")
     app.setOrganizationName("BatteryLogger")
     app.setWindowIcon(QIcon(str(resource_path("assets", "icons", "app.png"))))

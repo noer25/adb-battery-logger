@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from battery_logger.exporter import export_session
 from battery_logger.models import BatteryReading
 from battery_logger.paths import resource_path
 from battery_logger.session import RecordingSession
-from battery_logger.templates import TemplateManager
+from battery_logger.templates import BUILTIN_TEMPLATES, TemplateManager
 
 
 def make_template(path: Path, title: str = "自定义续航测试", stages=("阶段一", "阶段二")) -> Path:
@@ -107,6 +108,124 @@ def test_import_rejects_invalid_or_duplicate_template(tmp_path):
     manager.import_template(source)
     with pytest.raises(ValueError, match="已存在"):
         manager.import_template(source)
+
+
+def test_delete_custom_template_removes_copy_and_index(tmp_path):
+    source_a = make_template(tmp_path / "source_a.xlsx", "自定义续航A")
+    source_b = make_template(tmp_path / "source_b.xlsx", "自定义续航B")
+    manager = TemplateManager(tmp_path / "templates")
+    first = manager.import_template(source_a, display_name="自定义 A")
+    second = manager.import_template(source_b, display_name="自定义 B")
+
+    deleted = manager.delete_template(first.template_id)
+    assert deleted.template_id == first.template_id
+    assert not first.path.exists()
+    assert source_a.is_file()
+    assert source_b.is_file()
+    assert [item.template_id for item in manager.list_templates()] == [
+        item["id"] for item in BUILTIN_TEMPLATES
+    ] + [second.template_id]
+    assert manager.get(second.template_id).template_id == second.template_id
+    with pytest.raises(KeyError):
+        TemplateManager(tmp_path / "templates").get(first.template_id)
+    with pytest.raises(KeyError):
+        manager.delete_template(first.template_id)
+
+
+def test_delete_custom_template_rolls_back_when_index_write_fails(tmp_path, monkeypatch):
+    source = make_template(tmp_path / "rollback_source.xlsx")
+    storage = tmp_path / "templates"
+    manager = TemplateManager(storage)
+    custom = manager.import_template(source, display_name="回滚测试模板")
+    index_before = manager.index_path.read_bytes()
+
+    def fail_write(**_kwargs):
+        raise OSError("模拟磁盘写入失败")
+
+    monkeypatch.setattr(manager, "_write_index", fail_write)
+    with pytest.raises(OSError, match="模拟磁盘写入失败"):
+        manager.delete_template(custom.template_id)
+
+    assert custom.path.is_file()
+    assert list(storage.glob("*.delete")) == []
+    assert manager.index_path.read_bytes() == index_before
+    assert TemplateManager(storage).get(custom.template_id).display_name == "回滚测试模板"
+
+
+def test_delete_builtin_template_hides_and_restores_with_settings(tmp_path):
+    storage = tmp_path / "templates"
+    manager = TemplateManager(storage)
+    builtin = manager.list_templates()[1]
+    customized = manager.update_template(
+        builtin.template_id,
+        display_name="游戏专用流程",
+        stage_durations_minutes=[20, 30, 40],
+        export_options={"raw_samples": False},
+    )
+    asset_bytes = builtin.path.read_bytes()
+    custom = manager.import_template(
+        make_template(tmp_path / "custom.xlsx", "保留的自定义"),
+        display_name="保留的自定义",
+    )
+
+    manager.delete_template(builtin.template_id)
+    assert manager.has_hidden_builtins()
+    assert builtin.template_id not in {item.template_id for item in manager.list_templates()}
+    assert builtin.path.read_bytes() == asset_bytes
+    assert custom.template_id in {item.template_id for item in manager.list_templates()}
+    with pytest.raises(KeyError):
+        manager.get(builtin.template_id)
+
+    other_custom = manager.import_template(
+        make_template(tmp_path / "custom2.xlsx", "另一个自定义"),
+        display_name="另一个自定义",
+    )
+    manager.update_template(
+        custom.template_id, "保留的自定义", [50, 60], custom.export_options
+    )
+    assert manager.has_hidden_builtins()
+    assert TemplateManager(storage).has_hidden_builtins()
+    assert other_custom.template_id in {item.template_id for item in manager.list_templates()}
+
+    assert manager.restore_builtin_templates() == 1
+    assert not manager.has_hidden_builtins()
+    restored = TemplateManager(storage).get(builtin.template_id)
+    assert restored.display_name == customized.display_name
+    assert restored.stage_durations_minutes == (20, 30, 40)
+    assert restored.export_options["raw_samples"] is False
+    assert manager.restore_builtin_templates() == 0
+
+    legacy_dir = tmp_path / "legacy_templates"
+    legacy_dir.mkdir()
+    (legacy_dir / "index.json").write_text("[]", encoding="utf-8")
+    manager_legacy = TemplateManager(legacy_dir)
+    with pytest.raises(KeyError):
+        manager_legacy.delete_template("builtin_missing")
+    legacy_target = BUILTIN_TEMPLATES[0]["id"]
+    manager_legacy.delete_template(legacy_target)
+    assert json.loads((legacy_dir / "index.json").read_text(encoding="utf-8"))["hidden_builtin_ids"] == [legacy_target]
+    assert len(manager_legacy.list_templates()) == 2
+
+
+def test_delete_template_does_not_unlink_outside_storage(tmp_path):
+    storage = tmp_path / "templates"
+    storage.mkdir()
+    outside = tmp_path / "outside.xlsx"
+    outside.write_bytes(make_template(tmp_path / "base.xlsx").read_bytes())
+    (storage / "index.json").write_text(
+        json.dumps([{
+            "id": "custom_escape",
+            "test_type": "外部文件",
+            "template_name": "../outside.xlsx",
+            "stage_names": ["阶段一", "阶段二"],
+        }], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    manager = TemplateManager(storage)
+    assert manager.get("custom_escape").path.resolve() == outside.resolve()
+    manager.delete_template("custom_escape")
+    assert outside.is_file()
+    assert "custom_escape" not in {item.template_id for item in manager.list_templates()}
 
 
 def test_export_imported_template_without_original_chart(tmp_path):

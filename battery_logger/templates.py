@@ -151,14 +151,24 @@ class TemplateManager:
         try:
             data = json.loads(self.index_path.read_text(encoding="utf-8"))
             if isinstance(data, list):
-                return True, {"templates": data, "builtin_settings": {}}
+                return True, {"templates": data, "builtin_settings": {}, "hidden_builtin_ids": []}
             if not isinstance(data, dict):
                 raise ValueError("模板索引格式无效")
             records = data.get("templates", [])
             builtin_settings = data.get("builtin_settings", {})
-            if not isinstance(records, list) or not isinstance(builtin_settings, dict):
+            hidden_builtin_ids = data.get("hidden_builtin_ids", [])
+            if (
+                not isinstance(records, list)
+                or not isinstance(builtin_settings, dict)
+                or not isinstance(hidden_builtin_ids, list)
+            ):
                 raise ValueError("模板索引格式无效")
-            return True, {"templates": records, "builtin_settings": builtin_settings}
+            hidden_builtin_ids = [item_id for item_id in hidden_builtin_ids if isinstance(item_id, str)]
+            return True, {
+                "templates": records,
+                "builtin_settings": builtin_settings,
+                "hidden_builtin_ids": hidden_builtin_ids,
+            }
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             self.load_warning = f"模板索引读取失败：{exc}"
             return False, {}
@@ -166,11 +176,29 @@ class TemplateManager:
     def _records(self) -> list[dict]:
         return self._read_index()[1].get("templates", [])
 
-    def _write_index(self, *, legacy: bool, templates: list[dict], builtin_settings: dict) -> None:
-        if legacy and not builtin_settings:
+    def _write_index(
+        self,
+        *,
+        legacy: bool,
+        templates: list[dict],
+        builtin_settings: dict,
+        hidden_builtin_ids=None,
+    ) -> None:
+        known_ids = {item["id"] for item in BUILTIN_TEMPLATES}
+        hidden = [
+            item_id
+            for item_id in dict.fromkeys(hidden_builtin_ids or [])
+            if item_id in known_ids
+        ]
+        if legacy and not builtin_settings and not hidden:
             payload = templates
         else:
-            payload = {"version": 2, "builtin_settings": builtin_settings, "templates": templates}
+            payload = {
+                "version": 2,
+                "builtin_settings": builtin_settings,
+                "hidden_builtin_ids": hidden,
+                "templates": templates,
+            }
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         temp_path = self.index_path.with_suffix(".tmp")
         temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -199,10 +227,13 @@ class TemplateManager:
         old_records = {}
         records = data.get("templates", [])
         builtin_settings = data.get("builtin_settings", {})
+        hidden_builtin_ids = set(data.get("hidden_builtin_ids", []))
         if legacy:
             old_records = {record.get("id"): record for record in records if isinstance(record, dict)}
         templates = []
         for item in BUILTIN_TEMPLATES:
+            if item["id"] in hidden_builtin_ids:
+                continue
             record = builtin_settings.get(item["id"], {})
             if not isinstance(record, dict):
                 record = {}
@@ -339,7 +370,12 @@ class TemplateManager:
             if record is None:
                 raise KeyError("找不到所选测试模板。")
             record.update(settings)
-        self._write_index(legacy=legacy, templates=records, builtin_settings=builtin_settings)
+        self._write_index(
+            legacy=legacy,
+            templates=records,
+            builtin_settings=builtin_settings,
+            hidden_builtin_ids=data.get("hidden_builtin_ids", []),
+        )
         return self.get(template_id)
 
     def import_template(self, source: Path | str, *, display_name: str | None = None, stage_durations_minutes=None, export_options=None) -> TestTemplate:
@@ -369,7 +405,12 @@ class TemplateManager:
         records = data.get("templates", [])
         records.append(record)
         try:
-            self._write_index(legacy=legacy, templates=records, builtin_settings=data.get("builtin_settings", {}))
+            self._write_index(
+                legacy=legacy,
+                templates=records,
+                builtin_settings=data.get("builtin_settings", {}),
+                hidden_builtin_ids=data.get("hidden_builtin_ids", []),
+            )
         except OSError:
             destination.unlink(missing_ok=True)
             raise
@@ -377,6 +418,71 @@ class TemplateManager:
             record["id"], test_type, tuple(stage_names), destination, False,
             display_name=name, stage_durations_minutes=durations, export_options=options,
         )
+
+    def delete_template(self, template_id: str) -> TestTemplate:
+        template = self.get(template_id)
+        legacy, data = self._read_index()
+        records = data.get("templates", [])
+        builtin_settings = data.get("builtin_settings", {})
+        hidden_builtin_ids = list(data.get("hidden_builtin_ids", []))
+        tombstone: Path | None = None
+        path: Path | None = None
+        if template.built_in:
+            if template_id not in hidden_builtin_ids:
+                hidden_builtin_ids.append(template_id)
+        else:
+            if not any(isinstance(item, dict) and item.get("id") == template_id for item in records):
+                raise KeyError("找不到所选测试模板。")
+            records = [
+                item
+                for item in records
+                if not (isinstance(item, dict) and item.get("id") == template_id)
+            ]
+            path = template.path.resolve()
+            storage_root = self.storage_dir.resolve()
+            if path.is_relative_to(storage_root) and path.suffix.lower() == ".xlsx" and path.exists():
+                tombstone = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.delete")
+                path.replace(tombstone)
+        try:
+            self._write_index(
+                legacy=legacy,
+                templates=records,
+                builtin_settings=builtin_settings,
+                hidden_builtin_ids=hidden_builtin_ids,
+            )
+        except OSError:
+            if tombstone is not None and path is not None:
+                tombstone.replace(path)
+            raise
+        if tombstone is not None:
+            try:
+                tombstone.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return template
+
+    def has_hidden_builtins(self) -> bool:
+        known_ids = {item["id"] for item in BUILTIN_TEMPLATES}
+        hidden = self._read_index()[1].get("hidden_builtin_ids", [])
+        return any(item_id in known_ids for item_id in hidden)
+
+    def restore_builtin_templates(self) -> int:
+        legacy, data = self._read_index()
+        known_ids = {item["id"] for item in BUILTIN_TEMPLATES}
+        hidden = [
+            item_id
+            for item_id in data.get("hidden_builtin_ids", [])
+            if item_id in known_ids
+        ]
+        if not hidden:
+            return 0
+        self._write_index(
+            legacy=legacy,
+            templates=data.get("templates", []),
+            builtin_settings=data.get("builtin_settings", {}),
+            hidden_builtin_ids=[],
+        )
+        return len(set(hidden))
 
     @staticmethod
     def download_template(template: TestTemplate, destination: Path | str) -> Path:

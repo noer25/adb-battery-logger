@@ -22,7 +22,9 @@ assert window.charge_auto_stop_checkbox.isEnabled()
 assert window.template_settings_button.text() == "模板设置菜单"
 assert window.download_template_action.text() == "下载当前模板"
 assert window.edit_template_action.text() == "编辑当前模板"
+assert window.delete_template_action.text() == "删除当前模板"
 assert window.import_template_action.text() == "导入新模板"
+assert window.restore_builtin_action.text() == "恢复内置模板"
 assert not hasattr(window, "download_template_button")
 assert not hasattr(window, "import_template_button")
 assert not window.windowIcon().isNull()

@@ -55,22 +55,26 @@ from .speed_curve import chart_axis_limits, event_curve_for_session, format_curv
 from .template_settings_dialog import TemplateSettingsDialog
 from .templates import TemplateManager, format_duration
 from .ui_theme import (
-    APP_BG,
-    BORDER,
+    DEFAULT_THEME,
     GREEN,
-    MUTED,
-    PAGE_BG,
-    RED,
-    SECONDARY,
+    THEME_NAMES,
     ToggleCheckBox,
     app_stylesheet,
+    apply_application_theme,
+    current_palette,
+    current_theme,
     icon,
     icon_label,
     icon_pixmap,
     legend_dash,
+    normalize_theme,
+    refresh_theme_widgets,
+    set_bound_icon,
     set_pill,
     set_property,
     style_pill,
+    theme_signals,
+    theme_swatch_icon,
 )
 from .ui_widgets import (
     DeviceCard,
@@ -109,27 +113,30 @@ def _soft_wrap_path(text: str) -> str:
     return text.replace("\\", "\\\u200b").replace("/", "/\u200b").replace("_", "_\u200b")
 
 
-def _style_chart(widget: pg.PlotWidget, y_text: str = "", x_text: str = "") -> None:
-    """把 pyqtgraph 图表统一成浅色卡片风格：细网格、无右边框、灰蓝文字。"""
+def _style_chart(widget: pg.PlotWidget, y_text: str | None = None, x_text: str | None = None) -> None:
+    """按当前全局主题刷新 pyqtgraph 坐标轴、文字与背景；未传标签时保留原标签。"""
+    palette = current_palette()
     plot = widget.getPlotItem()
     plot.setMenuEnabled(False)
     plot.hideButtons()
     plot.setContentsMargins(2, 2, 8, 2)
     for side in ("left", "bottom"):
         axis = plot.getAxis(side)
-        axis.setPen(pg.mkPen("#C9D1DE", width=1))
-        axis.setTextPen(pg.mkPen(SECONDARY))
-        axis.setTickPen(pg.mkPen("#D5DCE8"))
+        axis.setPen(pg.mkPen(palette.axis_line, width=1))
+        axis.setTextPen(pg.mkPen(palette.secondary))
+        axis.setTickPen(pg.mkPen(palette.axis_tick))
         axis.setStyle(tickLength=-4, tickFont=QFont("Microsoft YaHei UI", 8))
         axis.label.setFont(QFont("Microsoft YaHei UI", 8))
-        axis.label.setDefaultTextColor(QColor(MUTED))
+        axis.label.setDefaultTextColor(QColor(palette.muted))
+        label_text = y_text if side == "left" else x_text
+        axis.setLabel(axis.labelText if label_text is None else label_text)
     plot.showGrid(x=True, y=True, alpha=0.08)
-    plot.getAxis("left").setLabel(y_text)
-    plot.getAxis("bottom").setLabel(x_text)
-    widget.setBackground(QColor("#FFFFFF"))
+    if x_text is not None:
+        plot.getAxis("bottom").setLabel(x_text)
+    widget.setBackground(QColor(palette.surface))
     for side in ("top", "right"):
         plot.getAxis(side).setStyle(showValues=False, tickLength=0)
-        plot.getAxis(side).setPen(pg.mkPen("#FFFFFF"))
+        plot.getAxis(side).setPen(pg.mkPen(palette.surface))
 
 
 def flash_window_without_foreground(hwnd: int, flash_times: int = 5) -> bool:
@@ -159,6 +166,8 @@ def flash_window_without_foreground(hwnd: int, flash_times: int = 5) -> bool:
 
 
 class MainWindow(QMainWindow):
+    _handles_theme_descendants = True
+
     def __init__(self):
         super().__init__()
         self.setWindowFlag(Qt.FramelessWindowHint, True)
@@ -173,6 +182,11 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1180, 720)
         self.settings_store = SettingsStore()
         self.settings = self.settings_store.load()
+        self._theme = normalize_theme(self.settings.get("theme", DEFAULT_THEME))
+        self.settings["theme"] = self._theme
+        app = QApplication.instance()
+        if app is not None and (current_theme() != self._theme or not app.styleSheet()):
+            apply_application_theme(app, self._theme)
         self.template_manager = TemplateManager()
         self.serial = None
         self.session = None
@@ -203,6 +217,8 @@ class MainWindow(QMainWindow):
         self._setup_tray_icon()
         self._reload_templates()
         self._load_settings()
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_combo_changed)
+        theme_signals().themeChanged.connect(self._on_global_theme_changed)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(500)
@@ -450,7 +466,7 @@ class MainWindow(QMainWindow):
         chip_layout = QHBoxLayout(chip)
         chip_layout.setContentsMargins(10, 4, 12, 4)
         chip_layout.setSpacing(6)
-        icon_holder = icon_label("phone", SECONDARY, 13)
+        icon_holder = icon_label("phone", "@secondary", 13)
         icon_holder.setFixedSize(13, 13)
         chip_layout.addWidget(icon_holder, 0, Qt.AlignVCenter)
         self.top_device_label = QLabel("未连接设备")
@@ -460,6 +476,21 @@ class MainWindow(QMainWindow):
         self.top_device_pill = pill_label("muted", "未连接")
         chip_layout.addWidget(self.top_device_pill, 0, Qt.AlignVCenter)
         layout.addWidget(chip, 0, Qt.AlignVCenter)
+
+        layout.addSpacing(6)
+        theme_label = QLabel("主题")
+        theme_label.setObjectName("themeLabel")
+        layout.addWidget(theme_label, 0, Qt.AlignVCenter)
+        self.theme_combo = QComboBox()
+        self.theme_combo.setObjectName("themeCombo")
+        self.theme_combo.setFixedWidth(124)
+        for theme_name in THEME_NAMES:
+            self.theme_combo.addItem(theme_swatch_icon(theme_name), theme_name, theme_name)
+        theme_index = self.theme_combo.findData(self._theme)
+        self.theme_combo.setCurrentIndex(theme_index if theme_index >= 0 else 0)
+        self.theme_combo.setToolTip("全局界面主题配色（RED / BLUE），选择后自动保存")
+        self.theme_combo.setCursor(Qt.PointingHandCursor)
+        layout.addWidget(self.theme_combo, 0, Qt.AlignVCenter)
 
         layout.addSpacing(6)
         self._win_min_btn = QPushButton()
@@ -527,7 +558,7 @@ class MainWindow(QMainWindow):
 
         refresh_port_button = QPushButton("刷新无线端口")
         refresh_port_button.setObjectName("linkButton")
-        refresh_port_button.setIcon(icon("refresh", RED, 12))
+        set_bound_icon(refresh_port_button, "refresh", "@accent", 12)
         refresh_port_button.setCursor(Qt.PointingHandCursor)
         refresh_port_button.setToolTip("已连接过但无线调试端口变化导致连接被拒绝时，读取手机当前端口并重新连接")
         refresh_port_button.clicked.connect(lambda _checked=False, c=charging: self.refresh_wireless_port(c))
@@ -625,12 +656,32 @@ class MainWindow(QMainWindow):
             layout.addLayout(preset_grid)
 
             self.template_menu = QMenu(self)
-            self.download_template_action = self.template_menu.addAction("下载当前模板")
-            self.edit_template_action = self.template_menu.addAction("编辑当前模板")
-            self.import_template_action = self.template_menu.addAction("导入新模板")
+            self.download_template_action = self.template_menu.addAction(
+                icon("download", "#4A566B", 13), "下载当前模板"
+            )
+            self.edit_template_action = self.template_menu.addAction(
+                icon("sliders", "#4A566B", 13), "编辑当前模板"
+            )
+            self.delete_template_action = self.template_menu.addAction(
+                icon("trash", "#D00026", 13), "删除当前模板"
+            )
+            self.template_menu.addSeparator()
+            self.import_template_action = self.template_menu.addAction(
+                icon("plus", "#4A566B", 13), "导入新模板"
+            )
+            self.restore_builtin_action = self.template_menu.addAction(
+                icon("refresh", "#4A566B", 13), "恢复内置模板"
+            )
+            self.download_template_action.setToolTip("把当前选中的模板另存为空白 Excel 文件")
+            self.edit_template_action.setToolTip("修改当前模板的名称、阶段持续时间和导出内容")
+            self.import_template_action.setToolTip("从 .xlsx 文件导入新的测试模板")
+            self.restore_builtin_action.setToolTip("重新显示已删除的内置模板，原有名称和时长设置保留")
             self.download_template_action.triggered.connect(self.download_current_template)
             self.edit_template_action.triggered.connect(self.edit_current_template)
+            self.delete_template_action.triggered.connect(self.delete_current_template)
             self.import_template_action.triggered.connect(self.import_template)
+            self.restore_builtin_action.triggered.connect(self.restore_builtin_templates)
+            self.template_menu.aboutToShow.connect(self._sync_template_menu_actions)
             self.template_settings_button = QPushButton("模板设置菜单")
             self.template_settings_button.setObjectName("sideMenuButton")
             self.template_settings_button.setIcon(icon("sliders", "#4A566B", 13))
@@ -833,8 +884,8 @@ class MainWindow(QMainWindow):
         viewport.setObjectName("centerViewport")
         viewport.setAutoFillBackground(False)
         palette = viewport.palette()
-        palette.setColor(QPalette.Base, QColor(PAGE_BG))
-        palette.setColor(QPalette.Window, QColor(PAGE_BG))
+        palette.setColor(QPalette.Base, QColor(current_palette().app_bg))
+        palette.setColor(QPalette.Window, QColor(current_palette().app_bg))
         viewport.setPalette(palette)
         return scroll, content, layout
 
@@ -848,14 +899,14 @@ class MainWindow(QMainWindow):
 
         heading = QHBoxLayout()
         heading.setSpacing(6)
-        heading.addWidget(icon_label("terminal", RED, 13))
+        heading.addWidget(icon_label("terminal", "@accent", 13))
         heading.addWidget(section_label("实时操作日志"))
         heading.addStretch(1)
         layout.addLayout(heading)
 
         feed = QHBoxLayout()
         feed.setSpacing(6)
-        feed.addWidget(icon_label("terminal", SECONDARY, 12))
+        feed.addWidget(icon_label("terminal", "@secondary", 12))
         feed_title = QLabel("ADB TELEMETRY FEED")
         feed_title.setObjectName("cardTitle")
         feed.addWidget(feed_title)
@@ -900,7 +951,7 @@ class MainWindow(QMainWindow):
         card_layout.addLayout(row)
 
     def _header_bar(self, spec: tuple[str, str], info: list[tuple[str, str]]) -> QFrame:
-        """页面顶栏：红色主操作按钮 + 计时块 + 独立运行状态块 + 采样/阶段（或事件）信息块。"""
+        """页面顶栏：主题色主操作按钮 + 计时块 + 独立运行状态块 + 采样/阶段（或事件）信息块。"""
         key, scope = spec
         card, bar = card_frame()
         bar.setContentsMargins(14, 10, 14, 10)
@@ -1037,7 +1088,7 @@ class MainWindow(QMainWindow):
         model_text = self.model_input.text().strip() or "型号未填写"
         if self.serial:
             self.top_device_label.setText(f"{self.serial} · {model_text}")
-            set_pill(self.top_device_pill, "采集中" if (discharging or charging) else "在线", "red" if (discharging or charging) else "green")
+            set_pill(self.top_device_pill, "采集中" if (discharging or charging) else "在线", "accent" if (discharging or charging) else "green")
         else:
             self.top_device_label.setText("未连接设备")
             set_pill(self.top_device_pill, "未连接", "muted")
@@ -1119,7 +1170,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(14, 11, 14, 10)
         header = QHBoxLayout()
         header.setSpacing(6)
-        header.addWidget(icon_label(icon_name, RED, 14))
+        header.addWidget(icon_label(icon_name, "@accent", 14))
         header.addWidget(accent_title(title))
         header.addSpacing(4)
         sub = QLabel(subtitle)
@@ -1137,7 +1188,7 @@ class MainWindow(QMainWindow):
         header.addWidget(metric_combo)
         layout.addLayout(header)
 
-        plot = pg.PlotWidget(background="#FFFFFF")
+        plot = pg.PlotWidget(background=current_palette().surface)
         _style_chart(plot, y_text, x_text)
         plot.setMinimumHeight(170)
         plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -1149,7 +1200,8 @@ class MainWindow(QMainWindow):
         footer = QHBoxLayout()
         footer.setSpacing(6)
         footer.setContentsMargins(2, 2, 2, 0)
-        footer.addWidget(legend_dash(pen_color, 16))
+        dash = legend_dash(pen_color, 16)
+        footer.addWidget(dash)
         legend_first = QLabel(pen_label)
         legend_first.setObjectName("legendText")
         footer.addWidget(legend_first)
@@ -1161,9 +1213,12 @@ class MainWindow(QMainWindow):
         style_pill(state_label, "muted", "STANDBY")
         footer.addWidget(state_label)
         layout.addLayout(footer)
-        # 主曲线的图例在切换指标时同步更新
-        self.plot_legend_label = legend_first
-        self.plot_legend_dash = footer.itemAt(0).widget()
+        if not hasattr(self, "_plot_legend_widgets"):
+            self._plot_legend_widgets = {}
+        self._plot_legend_widgets[plot] = (legend_first, dash)
+        if "plot_legend_dash" not in self.__dict__:
+            self.plot_legend_label = legend_first
+            self.plot_legend_dash = dash
         if not hasattr(self, "_plot_reset_buttons"):
             self._plot_reset_buttons = {}
         if not hasattr(self, "_plot_manual_range"):
@@ -1244,11 +1299,11 @@ class MainWindow(QMainWindow):
             "REAL-TIME BATTERY TELEMETRY",
             self.metric_combo,
             "电量 (%)",
-            RED,
+            current_palette().accent,
             "电量 (%)",
             "总经过时间 (s)",
         )
-        self.curve = self.plot_widget.plot([], [], pen=pg.mkPen(RED, width=2.2), connect="finite")
+        self.curve = self.plot_widget.plot([], [], pen=pg.mkPen(current_palette().accent, width=2.2), connect="finite")
         self.curve.setDownsampling(auto=True, method="peak")
         self.plot_reset_button = self._plot_reset_buttons[self.plot_widget]
         layout.addWidget(card, 1)
@@ -1276,7 +1331,7 @@ class MainWindow(QMainWindow):
         self._discharge_begin_stage_button.clicked.connect(self.start_next_stage)
         self._discharge_end_stage_button.setEnabled(False)
         self._discharge_begin_stage_button.setEnabled(False)
-        hint = QLabel("阶段的提交顺序与左侧“测试控制”完全一致；顶部红色按钮也会随阶段状态切换为“结束本阶段 / 开始下一阶段”。")
+        hint = QLabel("阶段的提交顺序与左侧“测试控制”完全一致；顶部主操作按钮也会随阶段状态切换为“结束本阶段 / 开始下一阶段”。")
         hint.setObjectName("statusText")
         hint.setWordWrap(True)
         control_row.addWidget(self._discharge_end_stage_button)
@@ -1367,7 +1422,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(14, 11, 14, 10)
         header = QHBoxLayout()
         header.setSpacing(6)
-        header.addWidget(icon_label("bolt", RED, 14))
+        header.addWidget(icon_label("bolt", "@accent_alt", 14))
         header.addWidget(accent_title("充电速度曲线"))
         header.addSpacing(4)
         sub = QLabel("CHARGING SPEED · 每 5 分钟一个节点，与导出 Excel 同源")
@@ -1378,7 +1433,7 @@ class MainWindow(QMainWindow):
         legend.setObjectName("legendText")
         header.addWidget(legend)
         layout.addLayout(header)
-        plot = pg.PlotWidget(background="#FFFFFF")
+        plot = pg.PlotWidget(background=current_palette().surface)
         _style_chart(plot, "电量 (%)", "时间 (分钟)")
         plot.setMouseEnabled(x=False, y=False)
         plot.getAxis("bottom").enableAutoSIPrefix(False)
@@ -1390,12 +1445,13 @@ class MainWindow(QMainWindow):
         self.charge_speed_plot_widget = plot
         self._plot_reset_buttons[plot] = None
         self._plot_manual_range[plot] = False
+        speed_color = current_palette().chart_speed
         self.charge_speed_curve = plot.plot(
             [], [],
-            pen=pg.mkPen("#3B6FE8", width=2.5),
+            pen=pg.mkPen(speed_color, width=2.5),
             symbol="o",
             symbolSize=6,
-            symbolBrush="#3B6FE8",
+            symbolBrush=speed_color,
             symbolPen=pg.mkPen("#FFFFFF", width=1.2),
             connect="finite",
         )
@@ -1403,7 +1459,81 @@ class MainWindow(QMainWindow):
         return card
 
     def _apply_stylesheet(self) -> None:
-        self.setStyleSheet(app_stylesheet())
+        self.setStyleSheet(app_stylesheet(getattr(self, "_theme", None)))
+
+    def set_theme(self, theme: str, *, persist: bool = True) -> str:
+        app = QApplication.instance()
+        target = normalize_theme(theme)
+        if target != current_theme() or app is None or not app.styleSheet():
+            apply_application_theme(app, target)
+        normalized = current_theme()
+        self._theme = normalized
+        self.settings["theme"] = normalized
+        self._sync_theme_combo()
+        if persist and hasattr(self, "model_input"):
+            self.save_settings()
+        return normalized
+
+    def _sync_theme_combo(self) -> None:
+        combo = getattr(self, "theme_combo", None)
+        if combo is None:
+            return
+        index = combo.findData(self._theme)
+        if index >= 0 and combo.currentIndex() != index:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(index)
+            combo.blockSignals(False)
+
+    def _on_theme_combo_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        theme = self.theme_combo.itemData(index)
+        self.set_theme(theme if theme is not None else self.theme_combo.itemText(index), persist=True)
+
+    def _on_global_theme_changed(self, theme: str) -> None:
+        if getattr(self, "_closing", False):
+            return
+        normalized = normalize_theme(theme)
+        self._theme = normalized
+        if isinstance(getattr(self, "settings", None), dict):
+            self.settings["theme"] = normalized
+        self._apply_stylesheet()
+        self._sync_theme_combo()
+        self._refresh_theme_viewports()
+        self._refresh_theme_charts()
+        refresh_theme_widgets(QApplication.instance(), self)
+
+    def _refresh_theme_viewports(self) -> None:
+        color = QColor(current_palette().app_bg)
+        for scroll in self.findChildren(QScrollArea, "centerScroll"):
+            viewport = scroll.viewport()
+            palette = viewport.palette()
+            palette.setColor(QPalette.Base, color)
+            palette.setColor(QPalette.Window, color)
+            viewport.setPalette(palette)
+
+    def _set_plot_legend(self, plot, text: str, color: str) -> None:
+        widgets = getattr(self, "_plot_legend_widgets", {}).get(plot)
+        if widgets is None:
+            return
+        legend_label, dash = widgets
+        legend_label.setText(text)
+        dash.setStyleSheet(f"background: {color}; border: none; border-radius: 1px;")
+
+    def _refresh_theme_charts(self) -> None:
+        if not hasattr(self, "plot_widget"):
+            return
+        palette = current_palette()
+        for plot in (self.plot_widget, self.charge_plot_widget, self.charge_speed_plot_widget):
+            _style_chart(plot)
+        self.refresh_plot()
+        self.charge_curve.setPen(pg.mkPen(GREEN, width=2.2))
+        self._set_plot_legend(self.charge_plot_widget, "电量 (%)", GREEN)
+        speed_color = palette.chart_speed
+        self.charge_speed_curve.setPen(pg.mkPen(speed_color, width=2.5))
+        self.charge_speed_curve.setSymbolBrush(QColor(speed_color))
+        self.charge_speed_curve.setSymbolPen(pg.mkPen(palette.surface, width=1.2))
+        self.refresh_charge_speed_curve()
 
     def _on_mode_changed(self, index: int) -> None:
         if not hasattr(self, "mode_stack"):
@@ -1433,6 +1563,9 @@ class MainWindow(QMainWindow):
         exporting = bool(self.exporting or self.charge_exporting)
         self.start_button.setEnabled(not (discharging or charging or exporting))
         self.charge_start_button.setEnabled(not (discharging or charging or exporting))
+        if hasattr(self, "template_settings_button"):
+            self.template_settings_button.setEnabled(not (discharging or self.exporting))
+            self._sync_template_menu_actions()
         if hasattr(self, "mode_stack"):
             self._sync_state_controls()
 
@@ -1473,31 +1606,69 @@ class MainWindow(QMainWindow):
         layout.setColumnStretch(column, 1)
         return value_label
 
-    def _reload_templates(self, selected_id: str | None = None) -> None:
+    def _reload_templates(self, selected_id: str | None = None, fallback_index: int = 0) -> None:
         selected_id = selected_id or self.test_type_combo.currentData()
         self.test_type_combo.clear()
         for template in self.template_manager.list_templates():
             label = template.display_name
             self.test_type_combo.addItem(label, template.template_id)
         index = self.test_type_combo.findData(selected_id)
-        self.test_type_combo.setCurrentIndex(index if index >= 0 else 0)
+        if index < 0:
+            count = self.test_type_combo.count()
+            index = min(max(fallback_index, 0), count - 1) if count else -1
+        self.test_type_combo.setCurrentIndex(index)
         self._update_template_plan()
 
     def _update_template_plan(self, *_args) -> None:
         template_id = self.test_type_combo.currentData()
         if not template_id:
-            self.template_settings_button.setToolTip("")
+            if self.template_manager.has_hidden_builtins():
+                self.template_settings_button.setToolTip(
+                    "当前没有可用模板\n可通过“导入新模板”或“恢复内置模板”添加"
+                )
+            else:
+                self.template_settings_button.setToolTip("当前没有可用模板，可通过“导入新模板”添加")
+            self._sync_template_menu_actions()
             return
         try:
             template = self.template_manager.get(template_id)
         except KeyError:
-            self.template_settings_button.setToolTip("")
+            self.template_settings_button.setToolTip("当前模板不可用")
+            self._sync_template_menu_actions()
             return
         durations = "、".join(
             f"{index + 1}. {name}：{format_duration(minutes)}"
             for index, (name, minutes) in enumerate(zip(template.stage_names, template.stage_durations_minutes))
         )
         self.template_settings_button.setToolTip(f"{template.display_name}\n{durations}")
+        self._sync_template_menu_actions()
+
+    def _sync_template_menu_actions(self) -> None:
+        if not hasattr(self, "template_menu"):
+            return
+        busy = bool((self.session and self.session.active) or self.exporting)
+        try:
+            template = self._selected_template()
+        except (KeyError, ValueError):
+            template = None
+        has_template = template is not None
+        self.download_template_action.setEnabled(has_template and not busy)
+        self.edit_template_action.setEnabled(has_template and not busy)
+        self.delete_template_action.setEnabled(has_template and not busy)
+        self.import_template_action.setEnabled(not busy)
+        self.restore_builtin_action.setEnabled(
+            self.template_manager.has_hidden_builtins() and not busy
+        )
+        if template is None:
+            self.delete_template_action.setToolTip("请先选择要删除的测试模板")
+        elif template.built_in:
+            self.delete_template_action.setToolTip(
+                f"从列表移除内置模板“{template.display_name}”（可通过“恢复内置模板”找回）"
+            )
+        else:
+            self.delete_template_action.setToolTip(
+                f"删除自定义模板“{template.display_name}”及其本地副本"
+            )
 
     def _selected_template(self):
         template_id = self.test_type_combo.currentData()
@@ -1579,7 +1750,106 @@ class MainWindow(QMainWindow):
         self.save_settings()
         self.log(f"模板设置已保存：“{updated.display_name}”。")
 
+    def delete_current_template(self) -> None:
+        try:
+            template = self._selected_template()
+        except (KeyError, ValueError) as exc:
+            QMessageBox.warning(self, "无法删除模板", str(exc))
+            return
+        if self.session and self.session.active:
+            QMessageBox.information(self, "测试进行中", "测试期间不能删除模板。")
+            return
+        if self.exporting:
+            QMessageBox.information(self, "正在导出", "导出进行中不能删除模板，请稍候。")
+            return
+
+        if template.built_in:
+            message = (
+                f"确定删除内置模板“{template.display_name}”吗？\n\n"
+                "该模板将从下拉列表中移除，软件自带的原始文件会保留；"
+                "之后可通过“模板设置菜单 → 恢复内置模板”重新显示。"
+            )
+        else:
+            message = (
+                f"确定删除模板“{template.display_name}”吗？\n\n"
+                "软件中保存的模板副本和设置将被删除，你原来选择的文件不受影响，删除后不可恢复。"
+            )
+        if self.test_type_combo.count() == 1:
+            message += "\n\n这是当前最后一个测试模板，删除后需要重新导入模板"
+            message += "或恢复内置模板才能开始新测试。" if (
+                template.built_in or self.template_manager.has_hidden_builtins()
+            ) else "才能开始新测试。"
+        answer = QMessageBox.question(
+            self,
+            "删除模板",
+            message,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+
+        deleted_index = self.test_type_combo.currentIndex()
+        session = self.session
+        snapshot_created = False
+        if (
+            not template.built_in
+            and session is not None
+            and not session.active
+            and session.template_path
+            and Path(session.template_path).resolve() == template.path.resolve()
+        ):
+            snapshot_path = session.directory / "template_snapshot.xlsx"
+            try:
+                self.template_manager.download_template(template, snapshot_path)
+                session.rebind_template(snapshot_path)
+                snapshot_created = True
+            except OSError as exc:
+                QMessageBox.critical(
+                    self, "模板删除失败", f"无法为当前测试结果备份模板，已取消删除：\n{exc}"
+                )
+                return
+
+        try:
+            deleted = self.template_manager.delete_template(template.template_id)
+        except (OSError, KeyError) as exc:
+            detail = exc.args[0] if exc.args else "找不到所选测试模板。"
+            QMessageBox.warning(self, "模板删除失败", str(detail))
+            return
+
+        self._reload_templates(deleted.template_id, fallback_index=deleted_index)
+        self.save_settings()
+        if deleted.built_in:
+            self.log(f"内置模板“{deleted.display_name}”已从列表删除，可通过“恢复内置模板”找回。")
+        else:
+            suffix = "，当前测试结果使用的模板已备份到会话目录，仍可正常导出 Excel。" if snapshot_created else "。"
+            self.log(f"已删除模板“{deleted.display_name}”及其本地副本{suffix}")
+
+    def restore_builtin_templates(self) -> None:
+        if self.session and self.session.active:
+            QMessageBox.information(self, "测试进行中", "测试期间不能恢复内置模板。")
+            return
+        if self.exporting:
+            QMessageBox.information(self, "正在导出", "导出进行中不能恢复内置模板，请稍候。")
+            return
+        current_id = self.test_type_combo.currentData()
+        current_index = self.test_type_combo.currentIndex()
+        try:
+            restored = self.template_manager.restore_builtin_templates()
+        except OSError as exc:
+            QMessageBox.warning(self, "恢复内置模板失败", str(exc))
+            return
+        self._reload_templates(current_id, fallback_index=max(current_index, 0))
+        self.save_settings()
+        self.log(f"已恢复 {restored} 个内置模板。" if restored else "没有需要恢复的内置模板。")
+
     def _load_settings(self) -> None:
+        theme = normalize_theme(self.settings.get("theme", DEFAULT_THEME))
+        self._theme = theme
+        self.settings["theme"] = theme
+        if current_theme() != theme:
+            apply_application_theme(QApplication.instance(), theme)
+        self._sync_theme_combo()
         address = self.settings.get("connection_address", "")
         self.address_input.setText(address)
         self.charge_address_input.setText(address)
@@ -1619,6 +1889,7 @@ class MainWindow(QMainWindow):
             "charge_follow_up": self.charge_follow_checkbox.isChecked(),
             "charge_auto_stop": self.charge_auto_stop_checkbox.isChecked(),
             "active_mode": self.active_mode,
+            "theme": normalize_theme(self._theme),
         })
 
     def log(self, message: str) -> None:
@@ -1863,6 +2134,7 @@ class MainWindow(QMainWindow):
         self.export_button.setEnabled(False)
         self.test_type_combo.setEnabled(False)
         self.template_settings_button.setEnabled(False)
+        self._sync_template_menu_actions()
         self.interval_combo.setEnabled(False)
         self.connection_status.setText(f"正在采集：{self.serial}")
         self.backup_status.setText(_soft_wrap_path(f"自动备份：{self.session.directory}"))
@@ -1895,7 +2167,7 @@ class MainWindow(QMainWindow):
         fraction = reading.battery_fraction
         index = len(self.sample_history)
         level_text = f"{fraction * 100:.0f}" if fraction is not None else "—"
-        self.level_card.set_value(level_text, f"{reading.status} · 第 {index} 次采样", tone="green" if reading.status == "充电中" else "red")
+        self.level_card.set_value(level_text, f"{reading.status} · 第 {index} 次采样", tone="green" if reading.status == "充电中" else "accent")
         self.voltage_card.set_value(
             f"{reading.voltage_mv / 1000:.3f}" if reading.voltage_mv is not None else "—",
             f"最新读数 · {now_cn():%H:%M:%S}",
@@ -1916,11 +2188,15 @@ class MainWindow(QMainWindow):
     def refresh_plot(self, reset_range: bool = False) -> None:
         if reset_range:
             self._resume_plot_auto_range(self.plot_widget)
+        metric = self.metric_combo.currentIndex()
+        color = current_palette().accent
+        self.curve.setPen(pg.mkPen(color, width=2.2))
+        legend = ("电量 (%)", "电压 (V)", "温度 (°C)")[metric] if metric in (0, 1, 2) else "电量 (%)"
+        self._set_plot_legend(self.plot_widget, legend, color)
         if not self.sample_history:
             self.curve.setData([], [])
             self._update_plot_footer(self.points_label, self.plot_state_label, 0, False)
             return
-        metric = self.metric_combo.currentIndex()
         x = [sample["elapsed_seconds"] for sample in self.sample_history]
         if metric == 0:
             y = [
@@ -1930,22 +2206,15 @@ class MainWindow(QMainWindow):
             ]
             self.plot_widget.setLabel("left", "电量 (%)")
             self._set_auto_y_range(x, y, clamp=(0.0, 100.0), padding_ratio=0.06, min_span=4.0)
-            legend, color = "电量 (%)", RED
         elif metric == 1:
             y = [sample["voltage_mv"] / 1000 if sample.get("voltage_mv") is not None else math.nan for sample in self.sample_history]
             self.plot_widget.setLabel("left", "电压 (V)")
             self._set_auto_y_range(x, y, padding_ratio=0.12, min_span=0.05)
-            legend, color = "电压 (V)", RED
         else:
             y = [sample.get("temperature_c") if sample.get("temperature_c") is not None else math.nan for sample in self.sample_history]
             self.plot_widget.setLabel("left", "温度 (°C)")
             self._set_auto_y_range(x, y, padding_ratio=0.12, min_span=1.0)
-            legend, color = "温度 (°C)", RED
-        self.curve.setPen(pg.mkPen(color, width=2.2))
         self.curve.setData(x, y)
-        if hasattr(self, "plot_legend_label"):
-            self.plot_legend_label.setText(legend)
-            self.plot_legend_dash.setStyleSheet(f"background: {color}; border: none; border-radius: 1px;")
         running = bool(self.session and self.session.active)
         self._update_plot_footer(self.points_label, self.plot_state_label, len(self.sample_history), running)
 
@@ -1953,7 +2222,7 @@ class MainWindow(QMainWindow):
         if hasattr(points_label, "setText"):
             points_label.setText(f"共 {count} 点")
         if hasattr(state_label, "setText"):
-            set_pill(state_label, "LIVE" if running else "STANDBY", "red" if running else "muted")
+            set_pill(state_label, "LIVE" if running else "STANDBY", "accent" if running else "muted")
 
     def _set_auto_y_range(
         self,
@@ -2655,16 +2924,17 @@ class MainWindow(QMainWindow):
         x = [float(node["minutes"]) for node in nodes]
         y = [float(node["level"]) for node in nodes]
         self.charge_speed_curve.setData(x, y)
+        label_color = current_palette().chart_label
         if len(self.charge_speed_labels) == len(nodes):
             for item, node in zip(self.charge_speed_labels, nodes):
-                item.setText(format_curve_level(node["level"]), color="#4F5B7A")
+                item.setText(format_curve_level(node["level"]), color=label_color)
                 item.setPos(float(node["minutes"]), float(node["level"]))
         else:
             for label in self.charge_speed_labels:
                 self.charge_speed_plot_widget.removeItem(label)
             self.charge_speed_labels = []
             for node in nodes:
-                item = pg.TextItem(format_curve_level(node["level"]), color="#4F5B7A", anchor=(0.5, 1.3))
+                item = pg.TextItem(format_curve_level(node["level"]), color=label_color, anchor=(0.5, 1.3))
                 item.setPos(float(node["minutes"]), float(node["level"]))
                 self.charge_speed_plot_widget.addItem(item)
                 self.charge_speed_labels.append(item)
@@ -2829,6 +3099,10 @@ class MainWindow(QMainWindow):
                 return
 
         self._closing = True
+        try:
+            theme_signals().themeChanged.disconnect(self._on_global_theme_changed)
+        except (TypeError, RuntimeError):
+            pass
         self.timer.stop()
         if self.session and self.session.active:
             self._finish_session()

@@ -1,15 +1,18 @@
-﻿import os
+﻿import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
+from openpyxl import Workbook, load_workbook
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
+from battery_logger.exporter import export_session
 from battery_logger.main_window import MainWindow
 from battery_logger.template_settings_dialog import TemplateSettingsDialog
 from battery_logger.models import BatteryReading
@@ -98,8 +101,15 @@ def test_template_menu_actions_and_duration_alert(tmp_path, monkeypatch):
     assert window.template_settings_button.menu() is window.template_menu
     assert window.template_settings_button.text() == "模板设置菜单"
     assert window.template_menu.title() == ""
-    action_texts = [action.text() for action in window.template_menu.actions()]
-    assert action_texts == ["下载当前模板", "编辑当前模板", "导入新模板"]
+    action_texts = [
+        action.text() for action in window.template_menu.actions() if not action.isSeparator()
+    ]
+    assert action_texts == [
+        "下载当前模板", "编辑当前模板", "删除当前模板", "导入新模板", "恢复内置模板",
+    ]
+    assert sum(action.isSeparator() for action in window.template_menu.actions()) == 1
+    assert window.delete_template_action.isEnabled()
+    assert not window.restore_builtin_action.isEnabled()
     assert not hasattr(window, "download_template_button")
     assert not hasattr(window, "import_template_button")
     assert window.template_settings_button.toolTip()
@@ -126,7 +136,191 @@ def test_template_menu_actions_and_duration_alert(tmp_path, monkeypatch):
     assert window.session.stage_durations_minutes == (2, 2, 3, 4, 5, 6)
     assert window.session.export_options["raw_samples"] is False
     assert not window.template_settings_button.isEnabled()
+    assert not window.delete_template_action.isEnabled()
     window.session.finish()
+    window.close()
+
+
+def make_custom_xlsx(path, sheet_name="菜单自定义", stages=("阶段甲", "阶段乙")):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = sheet_name
+    ws["B11"], ws["C11"], ws["D11"] = "项目", "消耗电量", "剩余电量"
+    for row, stage in enumerate(stages, 12):
+        ws.cell(row=row, column=2, value=stage)
+    wb.save(path)
+    wb.close()
+    return path
+
+
+def test_delete_custom_template_from_menu_updates_selection_and_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr("battery_logger.main_window.TemplateManager", lambda: TemplateManager(tmp_path / "templates"))
+    window = make_window(tmp_path, monkeypatch)
+    source = make_custom_xlsx(tmp_path / "原始自定义.xlsx")
+    custom = window.template_manager.import_template(source, display_name="待删除自定义")
+    window._reload_templates(custom.template_id)
+    deleted_index = window.test_type_combo.currentIndex()
+    assert custom.template_id in [
+        window.test_type_combo.itemData(i) for i in range(window.test_type_combo.count())
+    ]
+
+    questions = []
+    monkeypatch.setattr(
+        "battery_logger.main_window.QMessageBox.question",
+        lambda *args: questions.append(args) or QMessageBox.No,
+    )
+    window.delete_current_template()
+    assert len(questions) == 1
+    assert custom.path.is_file()
+
+    monkeypatch.setattr("battery_logger.main_window.QMessageBox.question", lambda *args: QMessageBox.Yes)
+    window.delete_current_template()
+    assert not custom.path.exists()
+    assert source.is_file()
+    assert window.test_type_combo.findData(custom.template_id) == -1
+    assert window.test_type_combo.count() == 3
+    assert window.test_type_combo.currentIndex() == min(deleted_index, 2)
+    saved = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    assert saved["template_id"] == window.test_type_combo.currentData()
+    assert not window.restore_builtin_action.isEnabled()
+    assert window.delete_template_action.isEnabled()
+    assert "已删除模板“待删除自定义”" in window.log_output.toPlainText()
+    window.close()
+
+
+def test_delete_builtin_template_and_restore_from_menu(tmp_path, monkeypatch):
+    monkeypatch.setattr("battery_logger.main_window.TemplateManager", lambda: TemplateManager(tmp_path / "templates"))
+    window = make_window(tmp_path, monkeypatch)
+    builtin = window._selected_template()
+    asset_path = builtin.path
+    window.template_manager.update_template(
+        builtin.template_id, "自定义内置名", [10, 20, 30, 40, 50, 60], builtin.export_options
+    )
+    window._reload_templates(builtin.template_id)
+    monkeypatch.setattr("battery_logger.main_window.QMessageBox.question", lambda *args: QMessageBox.Yes)
+
+    window.delete_current_template()
+    assert asset_path.is_file()
+    assert window.test_type_combo.findData(builtin.template_id) == -1
+    assert window.test_type_combo.count() == 2
+    assert window.restore_builtin_action.isEnabled()
+    assert window.delete_template_action.isEnabled()
+
+    window.test_type_combo.setCurrentIndex(window.test_type_combo.count() - 1)
+    selected_before_restore = window.test_type_combo.currentData()
+    window.restore_builtin_templates()
+    assert window.test_type_combo.count() == 3
+    assert window.test_type_combo.currentData() == selected_before_restore
+    assert window.template_manager.get(builtin.template_id).display_name == "自定义内置名"
+    assert not window.restore_builtin_action.isEnabled()
+    window.close()
+
+
+def test_template_menu_disables_current_actions_when_list_empty(tmp_path, monkeypatch):
+    monkeypatch.setattr("battery_logger.main_window.TemplateManager", lambda: TemplateManager(tmp_path / "templates"))
+    window = make_window(tmp_path, monkeypatch)
+    for template in window.template_manager.list_templates():
+        window.template_manager.delete_template(template.template_id)
+    window._reload_templates()
+
+    assert window.test_type_combo.count() == 0
+    assert not window.download_template_action.isEnabled()
+    assert not window.edit_template_action.isEnabled()
+    assert not window.delete_template_action.isEnabled()
+    assert window.import_template_action.isEnabled()
+    assert window.restore_builtin_action.isEnabled()
+    assert window.template_settings_button.toolTip()
+
+    warnings = []
+    monkeypatch.setattr(
+        "battery_logger.main_window.QMessageBox.warning",
+        lambda *args: warnings.append(args),
+    )
+    window.start_test()
+    assert warnings and warnings[0][1] == "模板不可用"
+    window.restore_builtin_templates()
+    assert window.test_type_combo.count() == 3
+    assert window.delete_template_action.isEnabled()
+    window.close()
+
+
+def test_delete_template_guards_busy_states_and_preserves_finished_session_export(tmp_path, monkeypatch):
+    monkeypatch.setattr("battery_logger.main_window.TemplateManager", lambda: TemplateManager(tmp_path / "templates"))
+    monkeypatch.setattr("battery_logger.session.sessions_root", lambda: tmp_path / "sessions")
+    window = make_window(tmp_path, monkeypatch)
+    source = make_custom_xlsx(tmp_path / "会话模板.xlsx", "会话自定义表")
+    custom = window.template_manager.import_template(source, display_name="会话自定义")
+    window._reload_templates(custom.template_id)
+
+    session = RecordingSession(
+        device_model="删除验证机",
+        tester="",
+        test_type=custom.test_type,
+        stage_names=list(custom.stage_names),
+        template_name=custom.template_name,
+        template_path=custom.path,
+        template_display_name=custom.display_name,
+        base_dir=tmp_path / "sessions",
+    )
+    session.add_reading(BatteryReading(level=100, scale=100))
+    session.add_reading(BatteryReading(level=95, scale=100))
+    session.finish()
+    window.session = session
+
+    questions = []
+    informations = []
+    monkeypatch.setattr(
+        "battery_logger.main_window.QMessageBox.question",
+        lambda *args: questions.append(args) or QMessageBox.Yes,
+    )
+    monkeypatch.setattr(
+        "battery_logger.main_window.QMessageBox.information",
+        lambda *args: informations.append(args),
+    )
+
+    window.exporting = True
+    window.delete_current_template()
+    assert informations and informations[-1][1] == "正在导出"
+    assert not questions
+    assert custom.path.is_file()
+    window.exporting = False
+
+    window.delete_current_template()
+    assert len(questions) == 1
+    assert not custom.path.exists()
+    snapshot = Path(session.template_path)
+    assert snapshot == session.directory / "template_snapshot.xlsx"
+    assert snapshot.is_file()
+    metadata = json.loads(session.metadata_path.read_text(encoding="utf-8"))
+    assert metadata["template_path"] == str(snapshot.resolve())
+
+    output = tmp_path / "导出不受删除影响.xlsx"
+    export_session(session, output, snapshot)
+    wb = load_workbook(output)
+    assert custom.test_type in wb.sheetnames
+    assert "测试信息" in wb.sheetnames
+    wb.close()
+
+    other_source = make_custom_xlsx(tmp_path / "进行中模板.xlsx", "进行中自定义表")
+    other = window.template_manager.import_template(other_source, display_name="进行中模板")
+    window._reload_templates(other.template_id)
+    active_session = RecordingSession(
+        device_model="进行中手机",
+        tester="",
+        test_type=other.test_type,
+        stage_names=list(other.stage_names),
+        template_name=other.template_name,
+        template_path=other.path,
+        base_dir=tmp_path / "sessions",
+    )
+    window.session = active_session
+    try:
+        window.delete_current_template()
+        assert informations[-1][1] == "测试进行中"
+        assert len(questions) == 1
+        assert other.path.is_file()
+    finally:
+        active_session.finish()
     window.close()
 
 

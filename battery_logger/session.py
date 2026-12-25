@@ -193,6 +193,10 @@ class RecordingSession:
         self._sample_file.close()
         self._write_metadata()
 
+    def rebind_template(self, template_path: Path | str) -> None:
+        self.template_path = str(Path(template_path).resolve())
+        self._write_metadata()
+
     def _write_metadata(self) -> None:
         with self._metadata_lock:
             self._write_metadata_impl()

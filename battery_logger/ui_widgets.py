@@ -13,15 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .ui_theme import (
-    INK,
-    MUTED,
-    SECONDARY,
-    icon_label,
-    icon_pixmap,
-    set_pill,
-    style_pill,
-)
+from .ui_theme import current_palette, icon_pixmap, style_pill
 
 # 日志关键字配色（由浅到深，匹配参考图右侧日志的彩色关键字）
 _LOG_COLORS = (
@@ -131,12 +123,23 @@ class StatCard(QFrame):
         self._set_tone(tone)
 
     def _set_tone(self, tone: str) -> None:
-        dot_color = {"green": "#17C27A", "red": "#E4002B", "blue": "#3B6FE8", "amber": "#D99200"}.get(tone, "#AEB8C8")
+        self._tone = tone
+        palette = current_palette()
+        dot_color = {
+            "green": "#17C27A",
+            "red": "#E4002B",
+            "accent": palette.accent,
+            "blue": "#3B6FE8",
+            "amber": "#D99200",
+        }.get(tone, "#AEB8C8")
         self.dot.setPixmap(icon_pixmap("dot", dot_color, 10))
         self.value_label.setProperty("tone", tone)
         style = self.value_label.style()
         style.unpolish(self.value_label)
         style.polish(self.value_label)
+
+    def _refresh_theme_palette(self) -> None:
+        self._set_tone(self._tone)
 
     def set_value(self, value: str, caption: str | None = None, tone: str | None = None) -> None:
         self.value_label.setText(value)
@@ -228,23 +231,33 @@ class DeviceCard(QFrame):
         self.set_state("idle", "未连接")
 
     def set_state(self, state: str, pill_text: str) -> None:
+        self._state = state
+        self._pill_text = pill_text
+        self._apply_state_style()
+
+    def _apply_state_style(self) -> None:
+        state = self._state
         self.setProperty("state", state)
         style = self.style()
         style.unpolish(self)
         style.polish(self)
+        theme_palette = current_palette()
         palette = {
             "ready": ("green", "#E7F8F1", "#12B76A"),
             "linking": ("amber", "#FFF6E3", "#D99200"),
             "error": ("red", "#FDECEF", "#E4002B"),
-            "idle": ("muted", "#F0F3F8", "#8A95A8"),
+            "idle": ("muted", theme_palette.muted_surface, "#8A95A8"),
         }
         _, background, icon_color = palette.get(state, palette["idle"])
         self.icon_holder.setStyleSheet(f"QFrame {{ background: {background}; border-radius: 8px; }}")
         self.icon.setPixmap(icon_pixmap("phone", icon_color, 15))
-        name_color = {"ready": "#0E8C5E", "error": "#C20025", "linking": "#9A6500"}.get(state, INK)
+        name_color = {"ready": "#0E8C5E", "error": "#C20025", "linking": "#9A6500"}.get(state, theme_palette.ink)
         self.name_label.setStyleSheet(f"color: {name_color};")
-        set_pill(self.pill, pill_text, palette.get(state, palette["idle"])[0])
+        style_pill(self.pill, palette.get(state, palette["idle"])[0], self._pill_text)
         self.update()
+
+    def _refresh_theme_palette(self) -> None:
+        self._apply_state_style()
 
 
 class LogView(QPlainTextEdit):
